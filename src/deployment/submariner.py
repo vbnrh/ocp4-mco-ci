@@ -259,6 +259,45 @@ class Submariner(object):
         kubeconfig_path = get_kube_config_path(config.cluster_ctx.ENV_DATA['cluster_path'])
         deploy_broker_cmd = f"deploy-broker --kubeconfig {kubeconfig_path}"
         run_subctl_cmd(deploy_broker_cmd)
+        # K8s 1.24+ no longer auto-creates SA token Secrets. subctl polls SA.secrets[]
+        # waiting for a token — it never arrives. Explicitly create the token Secret so
+        # K8s populates it and adds it to SA.secrets[], unblocking subctl.
+        self._ensure_broker_sa_token(kubeconfig_path)
+
+    def _ensure_broker_sa_token(self, kubeconfig_path):
+        """
+        Create a long-lived token Secret for the submariner broker SA if one
+        doesn't exist. Required on K8s 1.24+ (OCP 5.0) where auto-creation of
+        SA token Secrets was removed. K8s still honours explicitly created
+        Secrets of type kubernetes.io/service-account-token by populating them
+        with a valid token and adding them to SA.secrets[].
+        """
+        sa_name = "submariner-k8s-broker-admin"
+        namespace = "submariner-k8s-broker"
+        secret_name = f"{sa_name}-token"
+        secret_manifest = (
+            f"apiVersion: v1\n"
+            f"kind: Secret\n"
+            f"metadata:\n"
+            f"  name: {secret_name}\n"
+            f"  namespace: {namespace}\n"
+            f"  annotations:\n"
+            f"    kubernetes.io/service-account.name: {sa_name}\n"
+            f"type: kubernetes.io/service-account-token\n"
+        )
+        import tempfile, time
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+            f.write(secret_manifest)
+            tmp = f.name
+        try:
+            exec_cmd(f"oc apply -f {tmp} --kubeconfig {kubeconfig_path}")
+            logger.info(f"Created SA token Secret {secret_name} in {namespace}")
+            # Give K8s a moment to populate the token and update SA.secrets
+            time.sleep(5)
+        except Exception as e:
+            logger.warning(f"Could not create broker SA token Secret: {e}")
+        finally:
+            os.unlink(tmp)
 
     @retry(CommandFailed, tries=5, delay=30, backoff=1)
     def prepare_aws_cloud(self, cluster):
