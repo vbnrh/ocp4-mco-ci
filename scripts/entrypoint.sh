@@ -13,11 +13,17 @@ fi
 
 if [ ! -x /app/bin/openshift-install ] || ! /app/bin/openshift-install version 2>/dev/null | grep -q "$REQUESTED"; then
   echo "Downloading openshift-install $REQUESTED..."
+  # 5.x nightlies use release-5 stream; 4.x use release
+  if echo "$REQUESTED" | grep -q "^5\."; then
+    RELEASE_IMAGE="registry.ci.openshift.org/ocp/release-5:$REQUESTED"
+  else
+    RELEASE_IMAGE="registry.ci.openshift.org/ocp/release:$REQUESTED"
+  fi
   oc adm release extract \
     --registry-config /app/data/pull-secret \
     --command=openshift-install \
     --to /app/bin/ \
-    "registry.ci.openshift.org/ocp/release:$REQUESTED"
+    "$RELEASE_IMAGE"
   chmod +x /app/bin/openshift-install
   echo "Downloaded: $(/app/bin/openshift-install version | head -1)"
 else
