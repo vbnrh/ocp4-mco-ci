@@ -26,12 +26,34 @@ class OADPDeployment(OperatorDeployment):
             or OADP_DEFAULT_CATALOG_IMAGE
         )
 
+    def _oadp_in_redhat_operators(self):
+        """Check if redhat-oadp-operator is served by the redhat-operators catalog."""
+        try:
+            result = exec_cmd(
+                "oc get packagemanifest redhat-oadp-operator "
+                "-n openshift-marketplace "
+                "-o jsonpath='{.status.catalogSource}'",
+                ignore_error=True,
+            )
+            source = result.stdout.decode().strip().strip("'")
+            return source == "redhat-operators"
+        except Exception:
+            return False
+
     def _ensure_oadp_catalog_source(self):
         """
-        Create a dedicated CatalogSource for OADP when it's not
-        available in the cluster's default catalogs.
-        The catalog image is configurable via MULTICLUSTER.oadp_catalog_image.
+        Resolve which CatalogSource serves OADP and create a dedicated one
+        if needed. Returns the catalog source name to use in the subscription.
+
+        On OCS 5.0+, OADP is bundled in the redhat-operators (OCS) catalog —
+        no separate catalog is needed and the art-fbc unreleased image
+        (which requires Konflux credentials) is avoided entirely.
+        On 4.x, a dedicated oadp-catalog CatalogSource is created.
         """
+        if self._oadp_in_redhat_operators():
+            logger.info("OADP found in redhat-operators catalog — skipping dedicated catalog")
+            return "redhat-operators"
+
         try:
             cs = CatalogSource(
                 resource_name=OADP_CATALOG_NAME,
@@ -39,7 +61,7 @@ class OADPDeployment(OperatorDeployment):
             )
             cs.get()
             logger.info(f"CatalogSource {OADP_CATALOG_NAME} already exists")
-            return
+            return OADP_CATALOG_NAME
         except Exception:
             pass
 
@@ -71,6 +93,19 @@ class OADPDeployment(OperatorDeployment):
             namespace=constants.MARKETPLACE_NAMESPACE,
         )
         cs.wait_for_state("READY")
+        return OADP_CATALOG_NAME
+
+    def _build_oadp_subscription_yaml(self, catalog_source):
+        """Return path to a temp subscription yaml with the correct catalog source."""
+        with open(constants.OADP_SUBSCRIPTION_YAML) as f:
+            sub_data = yaml.safe_load(f)
+        sub_data["spec"]["source"] = catalog_source
+        sub_yaml = tempfile.NamedTemporaryFile(
+            mode="w+", prefix="oadp_sub_", suffix=".yaml", delete=False
+        )
+        yaml.dump(sub_data, sub_yaml, default_flow_style=False)
+        sub_yaml.flush()
+        return sub_yaml.name
 
     def do_deploy_oadp(self):
         """
@@ -85,9 +120,10 @@ class OADPDeployment(OperatorDeployment):
                 logger.info(
                     f"Deploying OADP Operator for  cluster {cluster.ENV_DATA['cluster_name']}"
                 )
-                self._ensure_oadp_catalog_source()
+                catalog_source = self._ensure_oadp_catalog_source()
+                sub_yaml_path = self._build_oadp_subscription_yaml(catalog_source)
                 self.deploy_operator(
-                    subscription_yaml=constants.OADP_SUBSCRIPTION_YAML,
+                    subscription_yaml=sub_yaml_path,
                     ns_yaml=constants.OADP_NS_YAML,
                 )
                 logger.info("Creating Resource DataProtectionApplication")
