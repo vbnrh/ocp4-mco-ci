@@ -403,8 +403,10 @@ class Deployment(object):
             if dr_op.get("catalogSourceName") != "redhat-operators":
                 dr_op["catalogSourceName"] = "redhat-operators"
                 needs_patch = True
-            if dr_op.get("channelName") != "stable-4.22":
-                dr_op["channelName"] = "stable-4.22"
+            ocs_version = framework.config.ENV_DATA.get("ocs_version", "5.0")
+            expected_channel = f"stable-{ocs_version}"
+            if dr_op.get("channelName") != expected_channel:
+                dr_op["channelName"] = expected_channel
                 needs_patch = True
             if dr_op.get("packageName") != "odr-cluster-operator":
                 dr_op["packageName"] = "odr-cluster-operator"
@@ -412,7 +414,7 @@ class Deployment(object):
             if dr_op.get("catalogSourceNamespaceName") != "openshift-marketplace":
                 dr_op["catalogSourceNamespaceName"] = "openshift-marketplace"
                 needs_patch = True
-            channel = dr_op.get("channelName", "stable-4.22")
+            channel = dr_op.get("channelName", expected_channel)
             pkg_json = self._cmd_output(
                 "oc get packagemanifest -n openshift-marketplace odr-cluster-operator -o json"
             )
@@ -594,16 +596,19 @@ class Deployment(object):
         framework.config.switch_default_cluster_ctx()
 
     def send_message(self):
-        # send gchat message
         for i in range(framework.config.nclusters):
             framework.config.switch_ctx(i)
             skip_notification = framework.config.REPORTING["messenger"][
                 "skip_notification"
             ]
             if not skip_notification:
+                cluster_name = framework.config.ENV_DATA.get("cluster_name", "unknown")
+                msg_type = framework.config.REPORTING["messenger"].get("type", "slack")
+                log.info(f"Sending {msg_type} notification for {cluster_name}")
                 message_reports()
+                log.info(f"Sent {msg_type} notification for {cluster_name}")
             else:
-                log.warning("Gchat notification will be skipped")
+                log.warning("Messenger notification will be skipped")
         framework.config.switch_default_cluster_ctx()
 
     def deploy_cnv(self):

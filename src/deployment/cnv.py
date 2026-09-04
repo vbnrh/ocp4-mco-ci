@@ -19,7 +19,7 @@ class CNVDeployment(OperatorDeployment):
         Create CNV nightly catalog source.
         Updates the catalog image tag based on the configured CNV version.
         """
-        cnv_version = config.ENV_DATA.get("cnv_version", "4.22")
+        cnv_version = config.ENV_DATA.get("cnv_version", "5.0")
         catalog_data = templating.load_yaml(constants.CNV_CATALOG_SOURCE_YAML)
         catalog_data["spec"]["image"] = (
             f"quay.io/openshift-cnv/nightly-catalog:{cnv_version}"
@@ -61,7 +61,7 @@ class CNVDeployment(OperatorDeployment):
         Prefers 'nightly-X.Y' channel matching cnv_version, falls back
         to the catalog's default channel.
         """
-        cnv_version = config.ENV_DATA.get("cnv_version", "4.21")
+        cnv_version = config.ENV_DATA.get("cnv_version", "5.0")
         target_channel = f"nightly-{cnv_version}"
 
         try:

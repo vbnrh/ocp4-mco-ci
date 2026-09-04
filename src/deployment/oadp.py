@@ -12,7 +12,7 @@ from src.ocs.resources.catalog_source import CatalogSource
 
 logger = logging.getLogger(__name__)
 
-OADP_DEFAULT_CATALOG_IMAGE = "registry.redhat.io/redhat/redhat-operator-index:v4.21"
+OADP_DEFAULT_CATALOG_IMAGE = "quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc:oadp-1.6__v5.0__oadp-rhel9-operator"
 OADP_CATALOG_NAME = "oadp-catalog"
 
 

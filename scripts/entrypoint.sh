@@ -1,12 +1,12 @@
 #!/bin/bash
 set -e
 
-DEFAULT_VERSION="4.22.0-0.nightly-2026-07-16-135205"
+DEFAULT_VERSION="latest"
 REQUESTED="${OCP_VERSION:-$DEFAULT_VERSION}"
 
 if [ "$REQUESTED" = "latest" ]; then
   echo "Resolving latest nightly..."
-  REQUESTED=$(curl -sf "https://amd64.ocp.releases.ci.openshift.org/api/v1/releasestream/4.22.0-0.nightly/latest" \
+  REQUESTED=$(curl -sf "https://amd64.ocp.releases.ci.openshift.org/api/v1/releasestream/5.0.0-0.nightly/latest" \
     | python3 -c "import json,sys; print(json.load(sys.stdin)['name'])")
   echo "Resolved: $REQUESTED"
 fi
@@ -42,7 +42,7 @@ ocp_hub_config: './samples/2_cluster_acm_setup/override_hub_config.yaml'
 ocp_sub_config: './samples/configure_submariner/override_config.yaml'
 ocp_hub_sub_config: './samples/configure_submariner/override_hub_config.yaml'
 use_installer_cache: false
-cache_version: '4.22.0-0.nightly-2026-07-16-135205'
+cache_version: '5.0.0-0.nightly'
 schedule_time_cleanup: '$CLEANUP_TIME'
 schedule_time_deploy: '$DEPLOY_TIME'
 schedule_time_deploy_sub: '$SUB_TIME'

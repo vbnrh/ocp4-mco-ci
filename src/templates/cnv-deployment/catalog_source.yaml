@@ -5,7 +5,7 @@ metadata:
   namespace: openshift-marketplace
 spec:
   displayName: OpenShift Virtualization Nightly Index
-  image: quay.io/openshift-cnv/nightly-catalog:4.22
+  image: quay.io/openshift-cnv/nightly-catalog:5.0
   publisher: Red Hat
   sourceType: grpc
   updateStrategy:

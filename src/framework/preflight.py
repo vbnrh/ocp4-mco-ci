@@ -217,7 +217,7 @@ def _verify_image_pull_access(pull_secret_path, errors, warnings):
 
     # CNV nightly catalog image
     if config.MULTICLUSTER.get("deploy_cnv"):
-        cnv_version = config.ENV_DATA.get("cnv_version", "4.22")
+        cnv_version = config.ENV_DATA.get("cnv_version", "5.0")
         images_to_check.append(
             (
                 f"quay.io/openshift-cnv/nightly-catalog:{cnv_version}",
@@ -329,8 +329,12 @@ def _check_aws_credentials(errors, warnings):
 def _check_cidr_overlap(errors):
     """
     Verify cluster network CIDRs don't overlap.
-    Overlapping CIDRs will cause Submariner to fail.
+    Skipped when globalnet is enabled — globalnet handles overlapping CIDRs
+    by assigning virtual IPs from a dedicated CIDR (242.0.0.0/16).
     """
+    for cluster in config.clusters:
+        if cluster.MULTICLUSTER.get("configure_submariner"):
+            return
     cluster_nets = []
     service_nets = []
 

@@ -3,16 +3,19 @@ set -e
 
 REGION="us-east-1"
 INSTANCE_TYPE="t3.large"
-DISK_SIZE=8
+DISK_SIZE=30
 KEY_NAME="vm-ocp-ci-deploy"
 SSH_KEY="$HOME/.ssh/id_ed25519"
 VPC_CIDR="10.99.0.0/24"
 VPC_NAME="ocp-ci-bastion-vpc"
 SG_NAME="ocp-ci-bastion-sg"
-IMAGE="quay.io/vbnrh/ocp-dr-pipeline:latest"
+IMAGE="quay.io/vbnrh/ocp-dr-pipeline:5.0"
 BASTION_FILE="$(dirname "$0")/../config/bastion.yaml"
-AWS="aws --region $REGION"
+PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+AWS_PROFILE="${AWS_PROFILE:-poweruser}"
+AWS="aws --region $REGION --profile $AWS_PROFILE"
 VERSION=""
+SKIP_CLEANUP=false
 
 SCHEDULE_DEPLOY=""
 SCHEDULE_CLEANUP=""
@@ -38,12 +41,13 @@ ist_to_utc() {
 
 usage() {
   echo "Usage: $0 [OPTIONS]"
-  echo "  --version <version|latest>   OCP nightly version (default: 4.22.0-0.nightly-2026-07-16-135205)"
+  echo "  --version <version|latest>   OCP nightly version (default: 5.0.0-0.nightly)"
   echo "  --deploy-at <HH:MM>          Schedule deploy time (default: now + 2 min)"
   echo "  --cleanup-at <HH:MM>         Schedule cleanup time (default: 20:00 IST / 14:30 UTC)"
   echo "  --sub-at <HH:MM>             Schedule submariner deploy time (default: 09:30 IST / 04:00 UTC)"
   echo "  --webhook <url>              Slack webhook URL"
   echo "  --ist                        Interpret --*-at times as IST (default: UTC)"
+  echo "  --skip-cleanup               Skip AWS cluster cleanup before launch"
   echo "  --cleanup                    Terminate EC2 and delete bastion VPC"
   exit 1
 }
@@ -56,6 +60,7 @@ while [[ $# -gt 0 ]]; do
     --sub-at) SCHEDULE_SUB="$2"; shift 2 ;;
     --webhook) WEBHOOK="$2"; shift 2 ;;
     --ist) USE_IST=true; shift ;;
+    --skip-cleanup) SKIP_CLEANUP=true; shift ;;
     --cleanup) CLEANUP=true; shift ;;
     *) usage ;;
   esac
@@ -95,6 +100,82 @@ if [ "$CLEANUP" = true ]; then
   exit 0
 fi
 
+# --- Clean up old cluster VPCs ---
+if [ "$SKIP_CLEANUP" != true ]; then
+  echo "Checking for stale cluster VPCs..."
+  CLUSTER_VPCS=$($AWS ec2 describe-vpcs --filters "Name=tag:Name,Values=dr*-vpc" --query 'Vpcs[*].VpcId' --output text 2>/dev/null)
+  if [ -n "$CLUSTER_VPCS" ] && [ "$CLUSTER_VPCS" != "None" ]; then
+    echo "Found stale cluster VPCs: $CLUSTER_VPCS"
+    for VPC in $CLUSTER_VPCS; do
+      echo "Destroying VPC $VPC..."
+      for inst in $($AWS ec2 describe-instances --filters "Name=vpc-id,Values=$VPC" "Name=instance-state-name,Values=running,stopped,pending" --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null); do
+        $AWS ec2 terminate-instances --instance-ids $inst >/dev/null 2>&1
+      done
+      for lb in $($AWS elbv2 describe-load-balancers --query "LoadBalancers[?VpcId=='$VPC'].LoadBalancerArn" --output text 2>/dev/null); do
+        $AWS elbv2 delete-load-balancer --load-balancer-arn "$lb" 2>/dev/null
+      done
+      for nat in $($AWS ec2 describe-nat-gateways --filter "Name=vpc-id,Values=$VPC" --query "NatGateways[?State!='deleted'].NatGatewayId" --output text 2>/dev/null); do
+        $AWS ec2 delete-nat-gateway --nat-gateway-id "$nat" >/dev/null 2>&1
+      done
+    done
+    echo "Waiting 90s for NAT gateways to delete..."
+    sleep 90
+    for VPC in $CLUSTER_VPCS; do
+      for eip in $($AWS ec2 describe-addresses --filters "Name=domain,Values=vpc" --query "Addresses[?AssociationId==null].AllocationId" --output text 2>/dev/null); do
+        $AWS ec2 release-address --allocation-id "$eip" 2>/dev/null
+      done
+      for eni in $($AWS ec2 describe-network-interfaces --filters "Name=vpc-id,Values=$VPC" --query 'NetworkInterfaces[].NetworkInterfaceId' --output text 2>/dev/null); do
+        $AWS ec2 delete-network-interface --network-interface-id "$eni" 2>/dev/null
+      done
+      for igw in $($AWS ec2 describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$VPC" --query 'InternetGateways[].InternetGatewayId' --output text 2>/dev/null); do
+        $AWS ec2 detach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$VPC" 2>/dev/null
+        $AWS ec2 delete-internet-gateway --internet-gateway-id "$igw" 2>/dev/null
+      done
+      for sub in $($AWS ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC" --query 'Subnets[].SubnetId' --output text 2>/dev/null); do
+        $AWS ec2 delete-subnet --subnet-id "$sub" 2>/dev/null
+      done
+      for rt in $($AWS ec2 describe-route-tables --filters "Name=vpc-id,Values=$VPC" --query "RouteTables[?Associations[0].Main!=\`true\`].RouteTableId" --output text 2>/dev/null); do
+        $AWS ec2 delete-route-table --route-table-id "$rt" 2>/dev/null
+      done
+      for sg in $($AWS ec2 describe-security-groups --filters "Name=vpc-id,Values=$VPC" --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null); do
+        RULES=$($AWS ec2 describe-security-groups --group-ids "$sg" --query 'SecurityGroups[0].IpPermissions' --output json 2>/dev/null)
+        [ "$RULES" != "[]" ] && [ -n "$RULES" ] && $AWS ec2 revoke-security-group-ingress --group-id "$sg" --ip-permissions "$RULES" 2>/dev/null
+        RULES=$($AWS ec2 describe-security-groups --group-ids "$sg" --query 'SecurityGroups[0].IpPermissionsEgress' --output json 2>/dev/null)
+        [ "$RULES" != "[]" ] && [ -n "$RULES" ] && $AWS ec2 revoke-security-group-egress --group-id "$sg" --ip-permissions "$RULES" 2>/dev/null
+        $AWS ec2 delete-security-group --group-id "$sg" 2>/dev/null
+      done
+      for vpce in $($AWS ec2 describe-vpc-endpoints --filters "Name=vpc-id,Values=$VPC" --query 'VpcEndpoints[].VpcEndpointId' --output text 2>/dev/null); do
+        $AWS ec2 delete-vpc-endpoints --vpc-endpoint-ids "$vpce" 2>/dev/null
+      done
+      $AWS ec2 delete-vpc --vpc-id "$VPC" 2>/dev/null && echo "Deleted VPC $VPC" || echo "Failed to delete $VPC (may need manual cleanup)"
+    done
+  else
+    echo "No stale cluster VPCs found."
+  fi
+fi
+
+# --- Clean up old bastion ---
+OLD_BASTION_VPC=$($AWS ec2 describe-vpcs --filters "Name=tag:Name,Values=$VPC_NAME" --query 'Vpcs[0].VpcId' --output text 2>/dev/null)
+if [ -n "$OLD_BASTION_VPC" ] && [ "$OLD_BASTION_VPC" != "None" ]; then
+  echo "Cleaning up old bastion VPC $OLD_BASTION_VPC..."
+  for inst in $($AWS ec2 describe-instances --filters "Name=vpc-id,Values=$OLD_BASTION_VPC" "Name=instance-state-name,Values=running,stopped,pending" --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null); do
+    $AWS ec2 terminate-instances --instance-ids "$inst" >/dev/null 2>&1
+    echo "Terminated $inst"
+  done
+  sleep 30
+  for igw in $($AWS ec2 describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$OLD_BASTION_VPC" --query 'InternetGateways[].InternetGatewayId' --output text 2>/dev/null); do
+    $AWS ec2 detach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$OLD_BASTION_VPC" 2>/dev/null
+    $AWS ec2 delete-internet-gateway --internet-gateway-id "$igw" 2>/dev/null
+  done
+  for sub in $($AWS ec2 describe-subnets --filters "Name=vpc-id,Values=$OLD_BASTION_VPC" --query 'Subnets[].SubnetId' --output text 2>/dev/null); do
+    $AWS ec2 delete-subnet --subnet-id "$sub" 2>/dev/null
+  done
+  for sg in $($AWS ec2 describe-security-groups --filters "Name=vpc-id,Values=$OLD_BASTION_VPC" --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null); do
+    $AWS ec2 delete-security-group --group-id "$sg" 2>/dev/null
+  done
+  $AWS ec2 delete-vpc --vpc-id "$OLD_BASTION_VPC" 2>/dev/null && echo "Deleted old bastion VPC"
+fi
+
 # --- Prerequisites ---
 echo "Checking prerequisites..."
 for f in "$SSH_KEY" "$SSH_KEY.pub" "data/pull-secret" "data/auth.yaml" "$HOME/.aws/credentials"; do
@@ -129,15 +210,8 @@ $AWS ec2 describe-key-pairs --key-names "$KEY_NAME" >/dev/null 2>&1 || \
 
 # --- Launch EC2 ---
 echo "Launching EC2 instance..."
-# Fedora 41+ has Podman pre-installed
-AMI=$($AWS ec2 describe-images --owners 125523088429 --filters "Name=name,Values=Fedora-Cloud-Base-AmazonEC2.*x86_64*" "Name=state,Values=available" --query 'sort_by(Images, &CreationDate)[-1].ImageId' --output text)
-if [ "$AMI" = "None" ] || [ -z "$AMI" ]; then
-  echo "Fedora AMI not found, falling back to Amazon Linux 2023..."
-  AMI=$($AWS ec2 describe-images --owners amazon --filters "Name=name,Values=al2023-ami-2023.*-x86_64" "Name=state,Values=available" --query 'sort_by(Images, &CreationDate)[-1].ImageId' --output text)
-  EC2_USER="${EC2_USER}"
-else
-  EC2_USER="fedora"
-fi
+AMI=$($AWS ec2 describe-images --owners amazon --filters "Name=name,Values=al2023-ami-2023.*-x86_64" "Name=state,Values=available" --query 'sort_by(Images, &CreationDate)[-1].ImageId' --output text)
+EC2_USER="ec2-user"
 INSTANCE_ID=$($AWS ec2 run-instances \
   --image-id "$AMI" --instance-type "$INSTANCE_TYPE" \
   --key-name "$KEY_NAME" --security-group-ids "$SG_ID" \
@@ -168,11 +242,27 @@ scp -i "$SSH_KEY" "$SSH_KEY" "${EC2_USER}@$EC2_IP:~/.ssh/id_ed25519"
 scp -i "$SSH_KEY" "$SSH_KEY.pub" "${EC2_USER}@$EC2_IP:~/.ssh/id_ed25519.pub"
 ssh -i "$SSH_KEY" ${EC2_USER}@"$EC2_IP" "chmod 600 ~/.ssh/id_ed25519"
 
-# --- Pull and run container ---
+# --- Install Docker, rsync code, build and run ---
+echo "Installing Docker..."
+ssh -i "$SSH_KEY" ${EC2_USER}@"$EC2_IP" "sudo dnf install -y docker && sudo systemctl start docker"
+
+echo "Syncing pipeline code to bastion..."
+rsync -az \
+  --exclude='.git' --exclude='venv' --exclude='bin/installer_cache' \
+  --exclude='bin/openshift-install' --exclude='bin/oc' --exclude='bin/kubectl' --exclude='bin/subctl' \
+  --exclude='external' --exclude='submariner_downloader_*' \
+  --exclude='*.pyc' --exclude='__pycache__' --exclude='.DS_Store' \
+  --exclude='broker-info.subm' --exclude='kubeconfig' \
+  --exclude='docs' --exclude='.claude' --exclude='logs' \
+  -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=no" \
+  "$PROJECT_ROOT/" "${EC2_USER}@$EC2_IP:/tmp/build-context/"
+
+echo "Building pipeline image on bastion (amd64)..."
+ssh -i "$SSH_KEY" ${EC2_USER}@"$EC2_IP" "cd /tmp/build-context && sudo docker build -f Dockerfile.pipeline -t $IMAGE . 2>&1 | tail -3"
+
 echo "Starting pipeline container..."
 ssh -i "$SSH_KEY" ${EC2_USER}@"$EC2_IP" bash <<REMOTE
-sudo podman pull $IMAGE
-sudo podman run -d --name pipeline \
+sudo docker run -d --name pipeline \
   -v /home/${EC2_USER}/secrets/pull-secret:/app/data/pull-secret:ro \
   -v /home/${EC2_USER}/secrets/auth.yaml:/app/data/auth.yaml:ro \
   -v /home/${EC2_USER}/.aws:/root/.aws:ro \
@@ -201,7 +291,7 @@ security_group_id: $SG_ID
 image: $IMAGE
 ocp_version: ${VERSION:-bundled}
 ssh_command: ssh -i $SSH_KEY ${EC2_USER}@$EC2_IP
-monitor: ssh -i $SSH_KEY ${EC2_USER}@$EC2_IP sudo podman logs -f pipeline
+monitor: ssh -i $SSH_KEY ${EC2_USER}@$EC2_IP sudo docker logs -f pipeline
 EOF
 
 echo ""
@@ -209,6 +299,6 @@ echo "========================================="
 echo "Pipeline running on EC2"
 echo "========================================="
 echo "SSH:     ssh -i $SSH_KEY ${EC2_USER}@$EC2_IP"
-echo "Monitor: ssh -i $SSH_KEY ${EC2_USER}@$EC2_IP sudo podman logs -f pipeline"
+echo "Monitor: ssh -i $SSH_KEY ${EC2_USER}@$EC2_IP sudo docker logs -f pipeline"
 echo "Cleanup: $0 --cleanup"
 echo "========================================="

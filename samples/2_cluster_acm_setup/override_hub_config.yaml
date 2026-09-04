@@ -1,9 +1,9 @@
 RUN:
   bin_dir: './bin'
-  client_version: '4.22.0-0.nightly'
+  client_version: '5.0.0-0.nightly'
 DEPLOYMENT:
   force_download_installer: false
-  installer_version : "4.22.0-0.nightly-2026-07-16-135205"
+  installer_version : "5.0.0-0.nightly"
   ssh_key: "~/.ssh/id_ed25519.pub"
   # ocp_mirror_url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp"
 ENV_DATA:
@@ -17,10 +17,10 @@ ENV_DATA:
   skip_ocs_deployment: false
   skip_ocs_cluster_creation: false
   enable_ocs_plugin: true
-  ocs_registry_image: "quay.io/rhceph-dev/ocs-registry@sha256:b19af273f56b9bcc970596aa819faf71be0467c1d6bd84e76ad47be2776ed848"
-  ocs_csv_channel: "stable-4.22"
-  ocs_version: '4.22'
-  cnv_version: '4.22'
+  ocs_registry_image: "quay.io/rhceph-dev/ocs-registry:5.0.0-32.konflux"
+  ocs_csv_channel: "stable-5.0"
+  ocs_version: '5.0'
+  cnv_version: '5.0'
 MULTICLUSTER:
   parallel_ocp_deployment: true
   acm_cluster: true
@@ -31,12 +31,10 @@ MULTICLUSTER:
   deploy_acm_hub_cluster: true
   import_managed_clusters: true
   exchange_ssl_certificate: true
-  # comment this out for acm unreleased version
-  # acm_hub_channel: 'release-2.13'
   # enable this for ACM un-released build
   acm_hub_unreleased: true
-  acm_unreleased_image: "2.16.1-DOWNSTREAM-2026-04-14-12-41-13"
-  mce_unreleased_image: "2.11.1-DOWNSTREAM-2026-04-16-18-29-12"
+  acm_unreleased_image: "5.0.0-DOWNSTREAM-2026-08-27-20-27-23"
+  mce_unreleased_image: "5.0.0-DOWNSTREAM-2026-08-30-08-31-59"
   deploy_cnv: true
   skip_gitops_deployment: false
   configure_discovered_dr: true
