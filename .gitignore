@@ -12,3 +12,8 @@ logs/
 external
 *.swp
 /config/*.yaml
+.DS_Store
+.claude/
+kubeconfig
+broker-info.subm
+submariner_downloader_*

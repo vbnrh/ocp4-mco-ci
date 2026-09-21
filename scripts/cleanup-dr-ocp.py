@@ -23,11 +23,13 @@ def job():
         pass
 
 for i in [environment['schedule_time_cleanup']]:
+    schedule.every().monday.at(i).do(job)
     schedule.every().tuesday.at(i).do(job)
     schedule.every().wednesday.at(i).do(job)
     schedule.every().thursday.at(i).do(job)
     schedule.every().friday.at(i).do(job)
     schedule.every().saturday.at(i).do(job)
+    schedule.every().sunday.at(i).do(job)
 
 while True:
     schedule.run_pending()

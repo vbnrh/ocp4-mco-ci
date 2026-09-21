@@ -1,5 +1,6 @@
 import logging
 import os
+import subprocess
 import sys
 import time
 import multiprocessing as mp
@@ -884,24 +885,18 @@ class Deployment(object):
         try:
             for i in range(framework.config.nclusters):
                 cluster = framework.config.clusters[i]
-                kube_config_path = get_kube_config_path(
-                    cluster.ENV_DATA["cluster_path"]
+                kube_config_path = get_kube_config_path(cluster.ENV_DATA["cluster_path"])
+                result = subprocess.run(
+                    ["subctl", "show", "connections", "--kubeconfig", kube_config_path],
+                    capture_output=True, text=True, timeout=120,
                 )
-                connect_check = (
-                    f"show connections --kubeconfig {kube_config_path}"
-                )
-                run_subctl_cmd(connect_check)
-            return {
-                "component": "Submariner",
-                "status": "PASS",
-                "detail": "Connections verified",
-            }
+                out = (result.stdout or "") + (result.stderr or "")
+                if "not installed" in out or " connected " not in f" {out} ":
+                    return {"component": "Submariner", "status": "FAIL",
+                            "detail": f"{cluster.ENV_DATA['cluster_name']}: {out.strip()[:200]}"}
+            return {"component": "Submariner", "status": "PASS", "detail": "Connections verified"}
         except Exception as e:
-            return {
-                "component": "Submariner",
-                "status": "FAIL",
-                "detail": str(e),
-            }
+            return {"component": "Submariner", "status": "FAIL", "detail": str(e)}
 
     def _check_dr(self):
         results = []

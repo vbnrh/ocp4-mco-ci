@@ -258,6 +258,17 @@ class Submariner(object):
         # FIX: Add explicit --kubeconfig parameter (follows official Submariner docs)
         kubeconfig_path = get_kube_config_path(config.cluster_ctx.ENV_DATA['cluster_path'])
         deploy_broker_cmd = f"deploy-broker --kubeconfig {kubeconfig_path}"
+        # WORKAROUND: ACM ships the MCS serviceimports CRD with v1beta1; upstream submariner-operator 0.24
+        # only accepts v1alpha1 and crash-loops, making deploy-broker time out. ACM restores v1beta1 later,
+        # so the hub operator may restart again; gateways stay connected.
+        try:
+            exec_cmd(
+                f"oc patch crd serviceimports.multicluster.x-k8s.io --subresource=status --type=merge "
+                f"-p '{{\"status\":{{\"storedVersions\":[\"v1alpha1\"]}}}}' --kubeconfig {kubeconfig_path}"
+            )
+            logger.info("Reset serviceimports storedVersions for upstream Submariner operator")
+        except Exception as e:
+            logger.warning(f"serviceimports storedVersions patch skipped: {e}")
         run_subctl_cmd(deploy_broker_cmd)
         # K8s 1.24+ no longer auto-creates SA token Secrets. subctl polls SA.secrets[]
         # waiting for a token — it never arrives. Explicitly create the token Secret so

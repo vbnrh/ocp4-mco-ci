@@ -31,9 +31,24 @@ def resolve_cached_installer(cache_version):
     print(f"[cache] Resolved {cache_version} -> {version}")
     return version
 
+def cleanup_previous_day():
+    yesterday = datetime.datetime.now() - datetime.timedelta(days=1)
+    month = yesterday.strftime("%b").lower()
+    day = str(yesterday.day)
+    year = str(yesterday.year)[2:]
+    suffix = month + '-' + day + '-' + year
+    dr1_path = f"/tmp/dr1-{suffix}"
+    dr2_path = f"/tmp/dr2-{suffix}"
+    if os.path.exists(dr1_path) or os.path.exists(dr2_path):
+        print(f"[pre-deploy] Cleaning up previous day's clusters: dr1-{suffix}, dr2-{suffix}")
+        os.system(f"cleanup-ocp --cluster-paths {dr1_path} {dr2_path} --is-managed-cluster True")
+    else:
+        print(f"[pre-deploy] No previous day clusters found ({suffix})")
+
 def job():
     try:
         print("executing")
+        cleanup_previous_day()
         if environment.get('use_installer_cache') and environment.get('cache_version'):
             resolved = resolve_cached_installer(environment['cache_version'])
             if resolved:
@@ -53,6 +68,14 @@ def job():
     except Exception:
         pass
     
+def job_cleanup():
+    try:
+        print("executing cleanup")
+        suffix = get_suffix()
+        os.system(f"cleanup-ocp --cluster-paths /tmp/dr1-{suffix} /tmp/dr2-{suffix} --is-managed-cluster True")
+    except Exception:
+        pass
+
 def job_submariner():
     try:
         print("executing")
@@ -75,6 +98,8 @@ for i in [environment['schedule_time_deploy']]:
     schedule.every().wednesday.at(i).do(job)
     schedule.every().thursday.at(i).do(job)
     schedule.every().friday.at(i).do(job)
+    schedule.every().saturday.at(i).do(job)
+    schedule.every().sunday.at(i).do(job)
 
 # rerun submariner script, Most of the time submariner won't be deployed successfully on previous cron job.
 for i in [environment['schedule_time_deploy_sub']]:
@@ -83,6 +108,17 @@ for i in [environment['schedule_time_deploy_sub']]:
     schedule.every().wednesday.at(i).do(job_submariner)
     schedule.every().thursday.at(i).do(job_submariner)
     schedule.every().friday.at(i).do(job_submariner)
+    schedule.every().saturday.at(i).do(job_submariner)
+    schedule.every().sunday.at(i).do(job_submariner)
+
+for i in [environment['schedule_time_cleanup']]:
+    schedule.every().monday.at(i).do(job_cleanup)
+    schedule.every().tuesday.at(i).do(job_cleanup)
+    schedule.every().wednesday.at(i).do(job_cleanup)
+    schedule.every().thursday.at(i).do(job_cleanup)
+    schedule.every().friday.at(i).do(job_cleanup)
+    schedule.every().saturday.at(i).do(job_cleanup)
+    schedule.every().sunday.at(i).do(job_cleanup)
 
 while True:
     schedule.run_pending()

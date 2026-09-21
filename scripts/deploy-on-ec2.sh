@@ -83,14 +83,14 @@ if [ "$CLEANUP" = true ]; then
     sleep 30
     if [ -n "$VPC" ]; then
       for subnet in $($AWS ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC" --query 'Subnets[*].SubnetId' --output text 2>/dev/null); do
-        $AWS ec2 delete-subnet --subnet-id "$subnet" 2>/dev/null
+        $AWS ec2 delete-subnet --subnet-id "$subnet" 2>/dev/null || true
       done
       for igw in $($AWS ec2 describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$VPC" --query 'InternetGateways[*].InternetGatewayId' --output text 2>/dev/null); do
-        $AWS ec2 detach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$VPC" 2>/dev/null
-        $AWS ec2 delete-internet-gateway --internet-gateway-id "$igw" 2>/dev/null
+        $AWS ec2 detach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$VPC" 2>/dev/null || true
+        $AWS ec2 delete-internet-gateway --internet-gateway-id "$igw" 2>/dev/null || true
       done
       for sg in $($AWS ec2 describe-security-groups --filters "Name=vpc-id,Values=$VPC" --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null); do
-        $AWS ec2 delete-security-group --group-id "$sg" 2>/dev/null
+        $AWS ec2 delete-security-group --group-id "$sg" 2>/dev/null || true
       done
       $AWS ec2 delete-vpc --vpc-id "$VPC" 2>/dev/null && echo "Deleted VPC $VPC"
     fi
@@ -112,7 +112,7 @@ if [ "$SKIP_CLEANUP" != true ]; then
         $AWS ec2 terminate-instances --instance-ids $inst >/dev/null 2>&1
       done
       for lb in $($AWS elbv2 describe-load-balancers --query "LoadBalancers[?VpcId=='$VPC'].LoadBalancerArn" --output text 2>/dev/null); do
-        $AWS elbv2 delete-load-balancer --load-balancer-arn "$lb" 2>/dev/null
+        $AWS elbv2 delete-load-balancer --load-balancer-arn "$lb" 2>/dev/null || true
       done
       for nat in $($AWS ec2 describe-nat-gateways --filter "Name=vpc-id,Values=$VPC" --query "NatGateways[?State!='deleted'].NatGatewayId" --output text 2>/dev/null); do
         $AWS ec2 delete-nat-gateway --nat-gateway-id "$nat" >/dev/null 2>&1
@@ -122,30 +122,30 @@ if [ "$SKIP_CLEANUP" != true ]; then
     sleep 90
     for VPC in $CLUSTER_VPCS; do
       for eip in $($AWS ec2 describe-addresses --filters "Name=domain,Values=vpc" --query "Addresses[?AssociationId==null].AllocationId" --output text 2>/dev/null); do
-        $AWS ec2 release-address --allocation-id "$eip" 2>/dev/null
+        $AWS ec2 release-address --allocation-id "$eip" 2>/dev/null || true
       done
       for eni in $($AWS ec2 describe-network-interfaces --filters "Name=vpc-id,Values=$VPC" --query 'NetworkInterfaces[].NetworkInterfaceId' --output text 2>/dev/null); do
-        $AWS ec2 delete-network-interface --network-interface-id "$eni" 2>/dev/null
+        $AWS ec2 delete-network-interface --network-interface-id "$eni" 2>/dev/null || true
       done
       for igw in $($AWS ec2 describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$VPC" --query 'InternetGateways[].InternetGatewayId' --output text 2>/dev/null); do
-        $AWS ec2 detach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$VPC" 2>/dev/null
-        $AWS ec2 delete-internet-gateway --internet-gateway-id "$igw" 2>/dev/null
+        $AWS ec2 detach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$VPC" 2>/dev/null || true
+        $AWS ec2 delete-internet-gateway --internet-gateway-id "$igw" 2>/dev/null || true
       done
       for sub in $($AWS ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC" --query 'Subnets[].SubnetId' --output text 2>/dev/null); do
-        $AWS ec2 delete-subnet --subnet-id "$sub" 2>/dev/null
+        $AWS ec2 delete-subnet --subnet-id "$sub" 2>/dev/null || true
       done
       for rt in $($AWS ec2 describe-route-tables --filters "Name=vpc-id,Values=$VPC" --query "RouteTables[?Associations[0].Main!=\`true\`].RouteTableId" --output text 2>/dev/null); do
-        $AWS ec2 delete-route-table --route-table-id "$rt" 2>/dev/null
+        $AWS ec2 delete-route-table --route-table-id "$rt" 2>/dev/null || true
       done
       for sg in $($AWS ec2 describe-security-groups --filters "Name=vpc-id,Values=$VPC" --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null); do
         RULES=$($AWS ec2 describe-security-groups --group-ids "$sg" --query 'SecurityGroups[0].IpPermissions' --output json 2>/dev/null)
-        [ "$RULES" != "[]" ] && [ -n "$RULES" ] && $AWS ec2 revoke-security-group-ingress --group-id "$sg" --ip-permissions "$RULES" 2>/dev/null
+        [ "$RULES" != "[]" ] && [ -n "$RULES" ] && $AWS ec2 revoke-security-group-ingress --group-id "$sg" --ip-permissions "$RULES" 2>/dev/null || true
         RULES=$($AWS ec2 describe-security-groups --group-ids "$sg" --query 'SecurityGroups[0].IpPermissionsEgress' --output json 2>/dev/null)
-        [ "$RULES" != "[]" ] && [ -n "$RULES" ] && $AWS ec2 revoke-security-group-egress --group-id "$sg" --ip-permissions "$RULES" 2>/dev/null
-        $AWS ec2 delete-security-group --group-id "$sg" 2>/dev/null
+        [ "$RULES" != "[]" ] && [ -n "$RULES" ] && $AWS ec2 revoke-security-group-egress --group-id "$sg" --ip-permissions "$RULES" 2>/dev/null || true
+        $AWS ec2 delete-security-group --group-id "$sg" 2>/dev/null || true
       done
       for vpce in $($AWS ec2 describe-vpc-endpoints --filters "Name=vpc-id,Values=$VPC" --query 'VpcEndpoints[].VpcEndpointId' --output text 2>/dev/null); do
-        $AWS ec2 delete-vpc-endpoints --vpc-endpoint-ids "$vpce" 2>/dev/null
+        $AWS ec2 delete-vpc-endpoints --vpc-endpoint-ids "$vpce" 2>/dev/null || true
       done
       $AWS ec2 delete-vpc --vpc-id "$VPC" 2>/dev/null && echo "Deleted VPC $VPC" || echo "Failed to delete $VPC (may need manual cleanup)"
     done
@@ -164,14 +164,14 @@ if [ -n "$OLD_BASTION_VPC" ] && [ "$OLD_BASTION_VPC" != "None" ]; then
   done
   sleep 30
   for igw in $($AWS ec2 describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$OLD_BASTION_VPC" --query 'InternetGateways[].InternetGatewayId' --output text 2>/dev/null); do
-    $AWS ec2 detach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$OLD_BASTION_VPC" 2>/dev/null
-    $AWS ec2 delete-internet-gateway --internet-gateway-id "$igw" 2>/dev/null
+    $AWS ec2 detach-internet-gateway --internet-gateway-id "$igw" --vpc-id "$OLD_BASTION_VPC" 2>/dev/null || true
+    $AWS ec2 delete-internet-gateway --internet-gateway-id "$igw" 2>/dev/null || true
   done
   for sub in $($AWS ec2 describe-subnets --filters "Name=vpc-id,Values=$OLD_BASTION_VPC" --query 'Subnets[].SubnetId' --output text 2>/dev/null); do
-    $AWS ec2 delete-subnet --subnet-id "$sub" 2>/dev/null
+    $AWS ec2 delete-subnet --subnet-id "$sub" 2>/dev/null || true
   done
   for sg in $($AWS ec2 describe-security-groups --filters "Name=vpc-id,Values=$OLD_BASTION_VPC" --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null); do
-    $AWS ec2 delete-security-group --group-id "$sg" 2>/dev/null
+    $AWS ec2 delete-security-group --group-id "$sg" 2>/dev/null || true
   done
   $AWS ec2 delete-vpc --vpc-id "$OLD_BASTION_VPC" 2>/dev/null && echo "Deleted old bastion VPC"
 fi

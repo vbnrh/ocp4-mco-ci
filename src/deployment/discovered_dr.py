@@ -2,6 +2,7 @@ import logging
 import tempfile
 import base64
 import yaml
+import time
 
 from src.framework import config
 from src.deployment.oadp import OADPDeployment
@@ -28,19 +29,133 @@ class DiscoveredDR(OADPDeployment):
         super().__init__()
 
     def deploy(self):
-        # deploy OADP operator
         self.do_deploy_oadp()
-
-        # Configure mirror peer
+        self._require_submariner_connected()
         self._configure_mirror_peer()
+        try:
+            self._deploy_dr_policy()
+        finally:
+            # s3StoreProfiles exist once MirrorPeer is ready; CA must be set regardless of DRPolicy outcome
+            self._add_cacert_ramen_configmap()
 
-        # Deploy dr policy
-        self._deploy_dr_policy()
+    def _require_submariner_connected(self, timeout=900):
+        """Peering and replication need the tunnel; don't start them without it."""
+        for cluster in get_non_acm_cluster_config(include_acm=True):
+            name = cluster.ENV_DATA["cluster_name"]
+            _ocp = ocp.OCP(cluster_kubeconfig=f"{cluster.ENV_DATA['cluster_path']}/auth/kubeconfig")
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    out = _ocp.exec_oc_cmd(
+                        "get gateways.submariner.io -n submariner-operator "
+                        "-o jsonpath='{.items[*].status.connections[*].status}'",
+                        out_yaml_format=False,
+                    )
+                    states = str(out).strip("'\" \n").split()
+                except Exception:
+                    states = []
+                if states and all(s == "connected" for s in states):
+                    logger.info(f"[{name}] Submariner connected")
+                    break
+                if time.time() > deadline:
+                    raise RuntimeError(f"[{name}] Submariner not connected after {timeout}s (states={states}); skipping DR setup")
+                time.sleep(30)
 
-        # Add CaCert to Ramen hub ConfigMap
-        self._add_cacert_ramen_configmap()
+    def _expose_provider_endpoints(self):
+        """
+        Create Routes for ocs-provider-server on each cluster and annotate
+        the StorageCluster so the MCO uses the routable endpoint for peering.
+        With non-overlapping CIDRs, Submariner routes service traffic directly
+        through the tunnel — only the provider gRPC endpoint needs a Route
+        because the MCO reads storageProviderPublicEndpoint from the annotation.
+        The router-allow NetworkPolicy is required: ODF's default policy on
+        ocs-provider-server drops ingress from openshift-ingress, so the Route
+        would resolve but the gRPC connection would be refused at the pod.
+        """
+        for cluster in get_non_acm_cluster_config(include_acm=True):
+            cluster_name = cluster.ENV_DATA["cluster_name"]
+            kubeconfig = f"{cluster.ENV_DATA['cluster_path']}/auth/kubeconfig"
+            _ocp = ocp.OCP(cluster_kubeconfig=kubeconfig)
+            ns = "openshift-storage"
+
+            # Allow the ingress router to reach the provider server on 50051
+            netpol = {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": {
+                    "name": "ocs-provider-server-router-allow",
+                    "namespace": ns,
+                },
+                "spec": {
+                    "podSelector": {
+                        "matchLabels": {"app": "ocsProviderApiServer"}
+                    },
+                    "policyTypes": ["Ingress"],
+                    "ingress": [
+                        {
+                            "from": [
+                                {
+                                    "namespaceSelector": {
+                                        "matchLabels": {
+                                            "kubernetes.io/metadata.name": "openshift-ingress"
+                                        }
+                                    }
+                                }
+                            ],
+                            "ports": [{"port": 50051, "protocol": "TCP"}],
+                        }
+                    ],
+                },
+            }
+            with tempfile.NamedTemporaryFile(
+                mode="w", prefix="provider-netpol-", suffix=".yaml", delete=False
+            ) as f:
+                yaml.safe_dump(netpol, f)
+                netpol_path = f.name
+            logger.info(
+                f"[{cluster_name}] Applying ocs-provider-server-router-allow NetworkPolicy"
+            )
+            _ocp.exec_oc_cmd(f"apply -f {netpol_path} -n {ns}")
+
+            try:
+                _ocp.exec_oc_cmd(f"get route ocs-provider-server -n {ns}")
+                logger.info(f"[{cluster_name}] Route ocs-provider-server already exists")
+            except Exception:
+                logger.info(f"[{cluster_name}] Creating Route for ocs-provider-server")
+                _ocp.exec_oc_cmd(
+                    f"create route passthrough ocs-provider-server "
+                    f"--service=ocs-provider-server --port=50051 -n {ns}"
+                )
+
+            route_host = _ocp.exec_oc_cmd(
+                f"get route ocs-provider-server -n {ns} "
+                f"-o jsonpath='{{.spec.host}}'"
+            )
+            if isinstance(route_host, bytes):
+                route_host = route_host.decode().strip("'")
+            else:
+                route_host = str(route_host).strip("'")
+
+            endpoint = f"{route_host}:443"
+            logger.info(f"[{cluster_name}] Annotating StorageCluster with endpoint {endpoint}")
+            _ocp.exec_oc_cmd(
+                f"annotate storagecluster ocs-storagecluster "
+                f"ocs.openshift.io/api-server-exported-address={endpoint} "
+                f"--overwrite -n {ns}"
+            )
+            np_yaml = _ocp.exec_oc_cmd(f"get networkpolicy ux-backend-proxy -n {ns} -o yaml", out_yaml_format=False)
+            if "token-exchange-agent" not in str(np_yaml):
+                logger.info(f"[{cluster_name}] Adding token-exchange-agent rule to ux-backend-proxy")
+                _ocp.exec_oc_cmd(
+                    f"patch networkpolicy ux-backend-proxy -n {ns} --type=json -p "
+                    "'[{\"op\":\"add\",\"path\":\"/spec/ingress/-\",\"value\":{\"from\":[{\"podSelector\":"
+                    "{\"matchLabels\":{\"app\":\"token-exchange-agent\"}}}],\"ports\":[{\"port\":8888,\"protocol\":\"TCP\"}]}}]'"
+                )
+            else:
+                logger.info(f"[{cluster_name}] ux-backend-proxy already allows token-exchange-agent")
 
     def _configure_mirror_peer(self):
+        self._expose_provider_endpoints()
         config.switch_acm_ctx()
         # Create mirror peer
         odf_running_version = get_semantic_ocs_version_from_config()
@@ -174,29 +289,27 @@ class DiscoveredDR(OADPDeployment):
         logger.info("Encoding Ca Cert")
         return base64.b64encode(root_ca_cert.stdout).decode("ascii")
 
-    def _add_cacert_ramen_configmap(self):
-        """
-        Add CaCert to Ramen hub ConfigMap
-
-        """
+    def _add_cacert_ramen_configmap(self, timeout=600):
+        """Add CA cert to every s3StoreProfile in the Ramen hub ConfigMap."""
         config.switch_acm_ctx()
         ca_cert_data_encode = self._get_root_ca_cert()
-        dr_ramen_hub_configmap_data = self._get_ramen_resource()
-        ramen_config = yaml.safe_load(
-            dr_ramen_hub_configmap_data.data["data"][
-                constants.DR_RAMEN_CONFIG_MANAGER_KEY
-            ]
-        )
-        logger.info("Adding Encoded Ca Cert to Ramen Hub configmap")
-        for s3profile in ramen_config["s3StoreProfiles"]:
+        deadline = time.time() + timeout
+        while True:
+            cm = self._get_ramen_resource()
+            ramen_config = yaml.safe_load(cm.data["data"][constants.DR_RAMEN_CONFIG_MANAGER_KEY]) or {}
+            profiles = ramen_config.get("s3StoreProfiles") or []
+            if profiles:
+                break
+            if time.time() > deadline:
+                raise RuntimeError("s3StoreProfiles never appeared in ramen-hub-operator-config")
+            logger.info("Waiting for s3StoreProfiles in ramen-hub-operator-config")
+            time.sleep(30)
+        for s3profile in profiles:
             s3profile["caCertificates"] = ca_cert_data_encode
-
-        dr_ramen_hub_configmap_data_get = dr_ramen_hub_configmap_data.get()
-        dr_ramen_hub_configmap_data_get["data"][
-            constants.DR_RAMEN_CONFIG_MANAGER_KEY
-        ] = str(ramen_config)
-        logger.info("Applying changes to Ramen Hub configmap")
-        self._update_config_map_commit(dict(dr_ramen_hub_configmap_data_get))
+        logger.info(f"Adding Encoded Ca Cert to {len(profiles)} S3 profile(s)")
+        cm_obj = cm.get()
+        cm_obj["data"][constants.DR_RAMEN_CONFIG_MANAGER_KEY] = yaml.safe_dump(ramen_config, sort_keys=False)
+        self._update_config_map_commit(dict(cm_obj))
         config.switch_default_cluster_ctx()
 
     def _get_ramen_resource(self):
