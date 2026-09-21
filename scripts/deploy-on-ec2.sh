@@ -114,6 +114,9 @@ if [ "$SKIP_CLEANUP" != true ]; then
       for lb in $($AWS elbv2 describe-load-balancers --query "LoadBalancers[?VpcId=='$VPC'].LoadBalancerArn" --output text 2>/dev/null); do
         $AWS elbv2 delete-load-balancer --load-balancer-arn "$lb" 2>/dev/null || true
       done
+      for clb in $($AWS elb describe-load-balancers --query "LoadBalancerDescriptions[?VPCId=='$VPC'].LoadBalancerName" --output text 2>/dev/null); do
+        $AWS elb delete-load-balancer --load-balancer-name "$clb" >/dev/null 2>&1 || true
+      done
       for nat in $($AWS ec2 describe-nat-gateways --filter "Name=vpc-id,Values=$VPC" --query "NatGateways[?State!='deleted'].NatGatewayId" --output text 2>/dev/null); do
         $AWS ec2 delete-nat-gateway --nat-gateway-id "$nat" >/dev/null 2>&1
       done
@@ -137,12 +140,17 @@ if [ "$SKIP_CLEANUP" != true ]; then
       for rt in $($AWS ec2 describe-route-tables --filters "Name=vpc-id,Values=$VPC" --query "RouteTables[?Associations[0].Main!=\`true\`].RouteTableId" --output text 2>/dev/null); do
         $AWS ec2 delete-route-table --route-table-id "$rt" 2>/dev/null || true
       done
-      for sg in $($AWS ec2 describe-security-groups --filters "Name=vpc-id,Values=$VPC" --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null); do
+      SGS=$($AWS ec2 describe-security-groups --filters "Name=vpc-id,Values=$VPC" --query "SecurityGroups[?GroupName!='default'].GroupId" --output text 2>/dev/null)
+      # pass 1: strip all rules from every SG (breaks cross-references)
+      for sg in $SGS; do
         RULES=$($AWS ec2 describe-security-groups --group-ids "$sg" --query 'SecurityGroups[0].IpPermissions' --output json 2>/dev/null)
-        [ "$RULES" != "[]" ] && [ -n "$RULES" ] && $AWS ec2 revoke-security-group-ingress --group-id "$sg" --ip-permissions "$RULES" 2>/dev/null || true
+        [ "$RULES" != "[]" ] && [ -n "$RULES" ] && $AWS ec2 revoke-security-group-ingress --group-id "$sg" --ip-permissions "$RULES" >/dev/null 2>&1 || true
         RULES=$($AWS ec2 describe-security-groups --group-ids "$sg" --query 'SecurityGroups[0].IpPermissionsEgress' --output json 2>/dev/null)
-        [ "$RULES" != "[]" ] && [ -n "$RULES" ] && $AWS ec2 revoke-security-group-egress --group-id "$sg" --ip-permissions "$RULES" 2>/dev/null || true
-        $AWS ec2 delete-security-group --group-id "$sg" 2>/dev/null || true
+        [ "$RULES" != "[]" ] && [ -n "$RULES" ] && $AWS ec2 revoke-security-group-egress --group-id "$sg" --ip-permissions "$RULES" >/dev/null 2>&1 || true
+      done
+      # pass 2: delete them
+      for sg in $SGS; do
+        $AWS ec2 delete-security-group --group-id "$sg" >/dev/null 2>&1 || true
       done
       for vpce in $($AWS ec2 describe-vpc-endpoints --filters "Name=vpc-id,Values=$VPC" --query 'VpcEndpoints[].VpcEndpointId' --output text 2>/dev/null); do
         $AWS ec2 delete-vpc-endpoints --vpc-endpoint-ids "$vpce" 2>/dev/null || true
