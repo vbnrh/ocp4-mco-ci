@@ -51,7 +51,10 @@ class DiscoveredDR(OADPDeployment):
                         "-o jsonpath='{.items[*].status.connections[*].status}'",
                         out_yaml_format=False,
                     )
-                    states = str(out).strip("'\" \n").split()
+                    raw = getattr(out, "stdout", out)
+                    if isinstance(raw, bytes):
+                        raw = raw.decode()
+                    states = str(raw).strip("'\" \n").split()
                 except Exception:
                     states = []
                 if states and all(s == "connected" for s in states):
@@ -143,16 +146,42 @@ class DiscoveredDR(OADPDeployment):
                 f"ocs.openshift.io/api-server-exported-address={endpoint} "
                 f"--overwrite -n {ns}"
             )
-            np_yaml = _ocp.exec_oc_cmd(f"get networkpolicy ux-backend-proxy -n {ns} -o yaml", out_yaml_format=False)
-            if "token-exchange-agent" not in str(np_yaml):
-                logger.info(f"[{cluster_name}] Adding token-exchange-agent rule to ux-backend-proxy")
-                _ocp.exec_oc_cmd(
-                    f"patch networkpolicy ux-backend-proxy -n {ns} --type=json -p "
-                    "'[{\"op\":\"add\",\"path\":\"/spec/ingress/-\",\"value\":{\"from\":[{\"podSelector\":"
-                    "{\"matchLabels\":{\"app\":\"token-exchange-agent\"}}}],\"ports\":[{\"port\":8888,\"protocol\":\"TCP\"}]}}]'"
-                )
-            else:
-                logger.info(f"[{cluster_name}] ux-backend-proxy already allows token-exchange-agent")
+            # odf-operator owns the ux-backend-proxy NetworkPolicy and rewrites its
+            # spec on every reconcile, so an in-place patch does not survive. Ship a
+            # second policy instead: NetworkPolicies are additive.
+            token_netpol = {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": {
+                    "name": "ux-backend-proxy-token-exchange-allow",
+                    "namespace": ns,
+                },
+                "spec": {
+                    "podSelector": {"matchLabels": {"app": "ux-backend-server"}},
+                    "policyTypes": ["Ingress"],
+                    "ingress": [
+                        {
+                            "from": [
+                                {
+                                    "podSelector": {
+                                        "matchLabels": {"app": "token-exchange-agent"}
+                                    }
+                                }
+                            ],
+                            "ports": [{"port": 8888, "protocol": "TCP"}],
+                        }
+                    ],
+                },
+            }
+            with tempfile.NamedTemporaryFile(
+                mode="w", prefix="token-exchange-netpol-", suffix=".yaml", delete=False
+            ) as f:
+                yaml.safe_dump(token_netpol, f)
+                token_netpol_path = f.name
+            logger.info(
+                f"[{cluster_name}] Applying ux-backend-proxy-token-exchange-allow NetworkPolicy"
+            )
+            _ocp.exec_oc_cmd(f"apply -f {token_netpol_path} -n {ns}")
 
     def _configure_mirror_peer(self):
         self._expose_provider_endpoints()

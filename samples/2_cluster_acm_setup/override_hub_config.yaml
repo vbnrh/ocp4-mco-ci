@@ -17,7 +17,7 @@ ENV_DATA:
   skip_ocs_deployment: false
   skip_ocs_cluster_creation: false
   enable_ocs_plugin: true
-  ocs_registry_image: "quay.io/rhceph-dev/ocs-registry:5.0.0-32.konflux"
+  ocs_registry_image: "quay.io/rhceph-dev/ocs-registry:5.0.0-53.konflux"
   ocs_csv_channel: "stable-5.0"
   ocs_version: '5.0'
   cnv_version: '5.0'

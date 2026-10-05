@@ -1,0 +1,30 @@
+# Allow the odf-multicluster token-exchange-agent to reach ux-backend-proxy:8888.
+#
+# odf-operator owns the `ux-backend-proxy` NetworkPolicy and rewrites its spec on
+# every reconcile, so patching that policy in place does not survive. NetworkPolicy
+# is additive (the union of all matching policies is allowed), so shipping a second
+# policy with the same podSelector is the supported way to widen the ingress.
+#
+# Apply on EVERY cluster that runs a token-exchange-agent (both spokes, and the hub
+# when the hub is also a DRCluster). See DR-FIX-02.
+#
+#   oc --kubeconfig <kubeconfig> apply -f np-token-exchange.yaml -n openshift-storage
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ux-backend-proxy-token-exchange-allow
+  namespace: openshift-storage
+spec:
+  podSelector:
+    matchLabels:
+      app: ux-backend-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: token-exchange-agent
+      ports:
+        - port: 8888
+          protocol: TCP
