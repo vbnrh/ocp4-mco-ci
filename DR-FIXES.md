@@ -10,6 +10,7 @@ root cause, what QE does differently, the permanent fix, and runnable stopgap st
 | [02](DR-FIX-02-ux-backend-proxy-networkpolicy.md) | MirrorPeer stuck `Configuring`, agent gets connection refused on :8888 | operator-owned NetworkPolicy excludes `token-exchange-agent` and reverts patches | ODF catalog bump |
 | [03](DR-FIX-03-ramen-drclusteroperator-channel.md) | `odr-cluster-operator` never installs on spokes | MCO rewrites ramen's `channelName` to `stable-4.16` when MirrorPeer goes Ready | ODF catalog bump |
 | [04](DR-FIX-04-drcluster-config-in-progress.md) | DRCluster `Validated=False(DRClusterConfigInProgress)` with the config already applied | ramen drops the `drcconfig-mw` ManifestWork event and never requeues | upstream ramen bug — nudge required |
+| [05](DR-FIX-05-klusterlet-netpols.md) | klusterlet CrashLoopBackOff, local-cluster AVAILABLE=Unknown, MCH stuck "Installing", MirrorPeer failed | MCE creates `open-cluster-management-agent` with `default-deny-all` but omits the 3 allow policies on OCP 5.0 | pipeline pre-create the 3 allow policies |
 
 ## The short version
 
@@ -42,6 +43,7 @@ kubeconfig path as the first argument.
 | `np-token-exchange.yaml` | 02 | Additive NetworkPolicy admitting `token-exchange-agent` → `ux-backend-server:8888` |
 | `fix-ramen-channel.py <hub-kubeconfig> [channel]` | 03 | Rewrites `drClusterOperator` in `ramen-hub-operator-config`, resolving the CSV from the live packagemanifest |
 | `nudge-drclusters.sh <hub-kubeconfig>` | 04 | Annotates every DRCluster to force one ramen reconcile, then waits for `Validated=True` |
+| `fix-klusterlet-netpols.sh <hub-kubeconfig>` | 05 | Applies the 3 missing allow NetworkPolicies in `open-cluster-management-agent`; waits for local-cluster AVAILABLE=True |
 | `verify-dr-stack.sh <spoke-kubeconfig> <hub-kubeconfig>` | — | End-to-end PASS/FAIL sweep: Submariner, peering, DR control plane, replication |
 
 ### Running them against the bastion
@@ -73,6 +75,10 @@ The fixes are sequential — each unblocks the evidence you need for the next, s
 applying them out of order mostly produces confusing symptoms.
 
 ```
+0. klusterlet recovers, local-cluster AVAILABLE=True   (DR-FIX-05)  ← hub only; check during ACM install phase
+        ↓
+   MCH Running, MCE ready
+        ↓
 1. ux-backend-server 2/2            (DR-FIX-01)
         ↓
 2. token-exchange-agent can reach :8888   (DR-FIX-02)
