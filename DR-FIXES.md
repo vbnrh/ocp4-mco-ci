@@ -11,6 +11,7 @@ root cause, what QE does differently, the permanent fix, and runnable stopgap st
 | [03](DR-FIX-03-ramen-drclusteroperator-channel.md) | `odr-cluster-operator` never installs on spokes | MCO rewrites ramen's `channelName` to `stable-4.16` when MirrorPeer goes Ready | ODF catalog bump |
 | [04](DR-FIX-04-drcluster-config-in-progress.md) | DRCluster `Validated=False(DRClusterConfigInProgress)` with the config already applied | ramen drops the `drcconfig-mw` ManifestWork event and never requeues | upstream ramen bug — nudge required |
 | [05](DR-FIX-05-klusterlet-netpols.md) | klusterlet CrashLoopBackOff, local-cluster AVAILABLE=Unknown, MCH stuck "Installing", MirrorPeer failed | MCE creates `open-cluster-management-agent` with `default-deny-all` but omits the 3 allow policies on OCP 5.0 | pipeline pre-create the 3 allow policies |
+| [06](DR-FIX-06-mco-stuck-phase2.md) | MirrorPeer stuck, token-exchange-agent pods never created, odfmo logs "waiting for tokenexchange addon" | odfmo crashes during Phase 1 (installAgents); on restart skips to Phase 2 with no ManifestWork | upstream odfmo crash-recovery fix; stopgap: delete stale MCA objects |
 
 ## The short version
 
@@ -44,6 +45,7 @@ kubeconfig path as the first argument.
 | `fix-ramen-channel.py <hub-kubeconfig> [channel]` | 03 | Rewrites `drClusterOperator` in `ramen-hub-operator-config`, resolving the CSV from the live packagemanifest |
 | `nudge-drclusters.sh <hub-kubeconfig>` | 04 | Annotates every DRCluster to force one ramen reconcile, then waits for `Validated=True` |
 | `fix-klusterlet-netpols.sh <hub-kubeconfig>` | 05 | Applies the 3 missing allow NetworkPolicies in `open-cluster-management-agent`; waits for local-cluster AVAILABLE=True |
+| `fix-mco-stuck-phase2.sh <hub-kubeconfig>` | 06 | Deletes stale tokenexchange MCA objects so odfmo re-runs Phase 1 and creates the addon ManifestWork |
 | `verify-dr-stack.sh <spoke-kubeconfig> <hub-kubeconfig>` | — | End-to-end PASS/FAIL sweep: Submariner, peering, DR control plane, replication |
 
 ### Running them against the bastion
