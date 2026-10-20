@@ -1,14 +1,16 @@
 import logging
 import tempfile
-import base64
+import threading
 import yaml
 import time
 
 from src.framework import config
 from src.deployment.oadp import OADPDeployment
+from src.deployment import dr_fixes
 from src.utility import constants
 from src.utility import templating
 from src.utility.utils import (
+    get_kube_config_path,
     get_non_acm_cluster_config,
     get_primary_cluster_config,
     exec_cmd,
@@ -27,16 +29,114 @@ logger = logging.getLogger(__name__)
 class DiscoveredDR(OADPDeployment):
     def __init__(self):
         super().__init__()
+        self._hub_kubeconfig = None
+        self._ramen_guard = None
+        self._ramen_guard_stop = threading.Event()
+
+    @property
+    def hub_kubeconfig(self):
+        """
+        Path to the hub kubeconfig.
+
+        Resolved once and passed explicitly to every hub-scoped call, because
+        the deployment switches the global KUBECONFIG as it moves between
+        clusters and the ramen guard runs across those switches.
+        """
+        if self._hub_kubeconfig is None:
+            acm_cluster = config.clusters[config.get_acm_index()]
+            self._hub_kubeconfig = get_kube_config_path(
+                acm_cluster.ENV_DATA["cluster_path"]
+            )
+        return self._hub_kubeconfig
+
+    @property
+    def dr_cluster_operator_channel(self):
+        """The odr-cluster-operator channel, read from the hub's own config."""
+        acm_cluster = config.clusters[config.get_acm_index()]
+        return f"stable-{acm_cluster.ENV_DATA.get('ocs_version', '5.0')}"
 
     def deploy(self):
+        """
+        Bring up the DR control plane, in dependency order.
+
+        Each step waits on the state the next one needs, and repairs the known
+        failure modes in the only window where the repair sticks. See the
+        "Order of operations" section of DR-FIXES.md — applying these out of
+        order mostly produces confusing symptoms.
+        """
         self.do_deploy_oadp()
         self._require_submariner_connected()
+        self._require_ux_backend_ready()
         self._configure_mirror_peer()
+        # odfmo rewrites drClusterOperator on the MirrorPeer Ready transition,
+        # so this is the first moment the correct value survives — and the last
+        # moment before ramen renders the ManifestWork that can claim
+        # openshift-operators if namespaceName is still blank (DR-FIX-08).
+        self._reassert_ramen_dr_cluster_operator()
         try:
             self._deploy_dr_policy()
         finally:
-            # s3StoreProfiles exist once MirrorPeer is ready; CA must be set regardless of DRPolicy outcome
+            # s3StoreProfiles exist once MirrorPeer is ready; CA must be set
+            # regardless of DRPolicy outcome
             self._add_cacert_ramen_configmap()
+
+    def _reassert_ramen_dr_cluster_operator(self, guard_seconds=2700):
+        """
+        DR-FIX-03/DR-FIX-08. Re-apply drClusterOperator once MirrorPeer is
+        Ready, then keep it correct for the rest of the DR phase.
+
+        One re-patch is not enough: odfmo writes this ConfigMap repeatedly
+        around the MirrorPeer Ready transition, and on oct-19-26 it was still
+        blanking the block half an hour later. The guard therefore runs in the
+        background rather than blocking the pipeline for the whole window.
+        """
+        channel = self.dr_cluster_operator_channel
+        try:
+            dr_fixes.assert_ramen_dr_cluster_operator(
+                channel, kubeconfig=self.hub_kubeconfig
+            )
+        except Exception as ex:
+            logger.error(f"Could not re-assert the ramen hub config: {ex}", exc_info=True)
+
+        def _guard():
+            try:
+                dr_fixes.guard_ramen_hub_config(
+                    channel,
+                    kubeconfig=self.hub_kubeconfig,
+                    duration=guard_seconds,
+                    stop_event=self._ramen_guard_stop,
+                )
+            except Exception:
+                logger.error("Ramen hub config guard failed", exc_info=True)
+
+        self._ramen_guard = threading.Thread(
+            target=_guard, name="ramen-hub-config-guard", daemon=True
+        )
+        self._ramen_guard.start()
+
+    def _stop_ramen_guard(self, timeout=60):
+        """End the background drClusterOperator guard and wait for it to exit."""
+        if not self._ramen_guard:
+            return
+        self._ramen_guard_stop.set()
+        self._ramen_guard.join(timeout=timeout)
+        if self._ramen_guard.is_alive():
+            logger.warning("Ramen hub config guard did not stop within %ss", timeout)
+        self._ramen_guard = None
+
+    def _require_ux_backend_ready(self, timeout=900):
+        """
+        Peering needs an onboarding token, which ux-backend-server serves behind
+        its oauth-proxy sidecar. Wait for the pod on every cluster and repair a
+        dead sidecar image (DR-FIX-01) rather than letting MirrorPeer fail later
+        with a misleading "secret not found" message.
+        """
+        for cluster in get_non_acm_cluster_config(include_acm=True):
+            name = cluster.ENV_DATA["cluster_name"]
+            kubeconfig = get_kube_config_path(cluster.ENV_DATA["cluster_path"])
+            dr_fixes.wait_for_ux_backend_ready(
+                name, kubeconfig=kubeconfig, timeout=timeout
+            )
 
     def _require_submariner_connected(self, timeout=900):
         """Peering and replication need the tunnel; don't start them without it."""
@@ -218,20 +318,39 @@ class DiscoveredDR(OADPDeployment):
             index += 1
         templating.dump_data_to_temp_yaml(mirror_peer_data, mirror_peer_yaml.name)
         exec_cmd(f"oc apply -f {mirror_peer_yaml.name}")
-        self._validate_mirror_peer(mirror_peer_data["metadata"]["name"])
+        peer_cluster_names = [
+            entry["clusterName"] for entry in mirror_peer_data["spec"]["items"]
+        ]
+        self._validate_mirror_peer(
+            mirror_peer_data["metadata"]["name"], peer_cluster_names
+        )
         config.switch_default_cluster_ctx()
 
-    def _validate_mirror_peer(self, resource_name):
+    def _validate_mirror_peer(self, resource_name, peer_cluster_names=None):
         """
         Validate mirror peer,
         Begins with CTX: ACM
 
         Waits for phase 'ExchangedSecret' (< 4.22) or 'Ready' (4.22+).
 
+        Args:
+            resource_name (str): MirrorPeer name
+            peer_cluster_names (list): ManagedCluster names in the peering, used
+                to recover odfmo if it deadlocks before deploying the agents
+
         Raises:
             ResourceWrongStatusException: If pod is not in expected state
 
         """
+        # Peering cannot progress until the token-exchange agents are actually
+        # deployed. odfmo can deadlock in Phase 2 waiting for an addon whose
+        # ManifestWork it never wrote (DR-FIX-06), which looks from here like a
+        # MirrorPeer that is simply slow.
+        if peer_cluster_names:
+            dr_fixes.wait_for_token_exchange_agents(
+                peer_cluster_names, kubeconfig=self.hub_kubeconfig, timeout=900
+            )
+
         mirror_peer = ocp.OCP(
             kind="MirrorPeer",
             resource_name=resource_name,
@@ -244,11 +363,11 @@ class DiscoveredDR(OADPDeployment):
             phase = mirror_peer.data.get("status", {}).get("phase", "")
             return phase in ("ExchangedSecret", "Ready")
 
-        sampler = TimeoutSampler(600, 5, func=_check_mirror_peer_ready)
+        sampler = TimeoutSampler(900, 15, func=_check_mirror_peer_ready)
         if not sampler.wait_for_func_status(True):
             raise ResourceWrongStatusException(
                 f"MirrorPeer {resource_name} did not reach expected phase "
-                f"(ExchangedSecret or Ready) within 600s"
+                f"(ExchangedSecret or Ready) within 900s"
             )
         phase = mirror_peer.data.get("status", {}).get("phase", "")
         logger.info(f"Mirror peer is in expected phase '{phase}'")
@@ -285,6 +404,17 @@ class DiscoveredDR(OADPDeployment):
         templating.dump_data_to_temp_yaml(dr_policy_hub_data, dr_policy_hub_yaml.name)
         self.dr_policy_name = dr_policy_hub_data["metadata"]["name"]
         exec_cmd(f"oc apply -f {dr_policy_hub_yaml.name}")
+
+        # A DRPolicy can only validate once both of its DRClusters have. That
+        # takes as long as OLM needs to install odr-cluster-operator on each
+        # spoke and ramen needs to apply drcconfig-mw — minutes, not the 180s
+        # this used to allow — and ramen can miss the event that would finish
+        # it off (DR-FIX-04).
+        dr_fixes.wait_for_drclusters_validated(
+            kubeconfig=self.hub_kubeconfig, timeout=1800
+        )
+        dr_fixes.check_shared_namespace_claim(kubeconfig=self.hub_kubeconfig)
+
         # Check the status of DRPolicy and wait for 'Reason' field to be set to 'Succeeded'
         dr_policy_resource = ocp.OCP(
             kind="DRPolicy",
@@ -292,8 +422,8 @@ class DiscoveredDR(OADPDeployment):
         )
         dr_policy_resource.get()
         sample = TimeoutSampler(
-            timeout=180,
-            sleep=3,
+            timeout=600,
+            sleep=15,
             func=self._get_status,
             resource_data=dr_policy_resource,
         )
@@ -303,90 +433,41 @@ class DiscoveredDR(OADPDeployment):
 
     def _get_status(self, resource_data):
         resource_data.reload_data()
-        reason = resource_data.data.get("status").get("conditions")[0].get("reason")
-        if reason == "Succeeded":
-            return True
-        return False
-
-    def _get_root_ca_cert(self):
-        """
-        Get root CA certificate
-        """
-        root_ca_cert = exec_cmd(
-            "oc get cm user-ca-bundle -n openshift-config -o jsonpath=\"{['data']['ca-bundle\.crt']}\""
+        conditions = resource_data.data.get("status", {}).get("conditions") or []
+        validated = next(
+            (c for c in conditions if c.get("type") == "Validated"), None
         )
-        logger.info("Encoding Ca Cert")
-        return base64.b64encode(root_ca_cert.stdout).decode("ascii")
+        condition = validated or (conditions[0] if conditions else {})
+        return condition.get("reason") == "Succeeded"
 
-    def _add_cacert_ramen_configmap(self, timeout=600):
-        """Add CA cert to every s3StoreProfile in the Ramen hub ConfigMap."""
+    def _add_cacert_ramen_configmap(self, timeout=900):
+        """
+        Give every s3StoreProfile the CA of the cluster hosting its bucket.
+
+        Each profile points at a different cluster's S3 route, so they need
+        different CAs — applying the hub's bundle to both left the spoke profile
+        unverifiable. The source is `default-ingress-cert` in
+        `openshift-config-managed`, which is the CA that actually signs those
+        routes; `user-ca-bundle` in `openshift-config` is a different (and on
+        these clusters often absent) trust store.
+        """
+        # The guard and this step both rewrite ramen_manager_config.yaml, so
+        # retire the guard before touching it — by now drClusterOperator has
+        # been held correct through the window that matters.
+        self._stop_ramen_guard()
+        cluster_cas = {}
+        for cluster in get_non_acm_cluster_config(include_acm=True):
+            name = cluster.ENV_DATA["cluster_name"]
+            kubeconfig = get_kube_config_path(cluster.ENV_DATA["cluster_path"])
+            ca = dr_fixes.get_ingress_ca_bundle(kubeconfig)
+            if ca:
+                cluster_cas[name] = ca
+            else:
+                logger.warning(f"[{name}] no default-ingress-cert CA bundle found")
         config.switch_acm_ctx()
-        ca_cert_data_encode = self._get_root_ca_cert()
-        deadline = time.time() + timeout
-        while True:
-            cm = self._get_ramen_resource()
-            ramen_config = yaml.safe_load(cm.data["data"][constants.DR_RAMEN_CONFIG_MANAGER_KEY]) or {}
-            profiles = ramen_config.get("s3StoreProfiles") or []
-            if profiles:
-                break
-            if time.time() > deadline:
-                raise RuntimeError("s3StoreProfiles never appeared in ramen-hub-operator-config")
-            logger.info("Waiting for s3StoreProfiles in ramen-hub-operator-config")
-            time.sleep(30)
-        for s3profile in profiles:
-            s3profile["caCertificates"] = ca_cert_data_encode
-        logger.info(f"Adding Encoded Ca Cert to {len(profiles)} S3 profile(s)")
-        cm_obj = cm.get()
-        cm_obj["data"][constants.DR_RAMEN_CONFIG_MANAGER_KEY] = yaml.safe_dump(ramen_config, sort_keys=False)
-        self._update_config_map_commit(dict(cm_obj))
-        config.switch_default_cluster_ctx()
-
-    def _get_ramen_resource(self):
-        dr_ramen_hub_configmap_data = ocp.OCP(
-            kind="ConfigMap",
-            resource_name=constants.DR_RAMEN_HUB_OPERATOR_CONFIG,
-            namespace=constants.OPENSHIFT_OPERATORS,
-        )
-        dr_ramen_hub_configmap_data.get()
-        return dr_ramen_hub_configmap_data
-
-    def _update_config_map_commit(self, config_map_data, prefix=None):
-        """
-        merge the config and update the resource
-
-        Args:
-            config_map_data (dict): base dictionary which will be later converted to yaml content
-            prefix (str): Used to identify temp yaml
-
-        """
-        logger.debug(
-            "Converting Ramen section (which is string) to dict and updating "
-            "config_map_data with the same dict"
-        )
-        ramen_section = {
-            f"{constants.DR_RAMEN_CONFIG_MANAGER_KEY}": yaml.safe_load(
-                config_map_data["data"].pop(f"{constants.DR_RAMEN_CONFIG_MANAGER_KEY}")
+        try:
+            dr_fixes.ensure_s3_profile_cacerts(
+                cluster_cas, kubeconfig=self.hub_kubeconfig, timeout=timeout
             )
-        }
-        logger.debug("Merge back the ramen_section with config_map_data")
-        config_map_data["data"].update(ramen_section)
-        for key in ["annotations", "creationTimestamp", "resourceVersion", "uid"]:
-            if config_map_data["metadata"].get(key):
-                config_map_data["metadata"].pop(key)
-
-        dr_ramen_configmap_yaml = tempfile.NamedTemporaryFile(
-            mode="w+", prefix=prefix, delete=False
-        )
-        yaml_serialized = yaml.dump(config_map_data)
-        logger.debug(
-            "Update yaml stream with a '|' for literal interpretation"
-            " which comes exactly right after the key 'ramen_manager_config.yaml'"
-        )
-        yaml_serialized = yaml_serialized.replace(
-            f"{constants.DR_RAMEN_CONFIG_MANAGER_KEY}:",
-            f"{constants.DR_RAMEN_CONFIG_MANAGER_KEY}: |",
-        )
-        logger.info(f"after serialize {yaml_serialized}")
-        dr_ramen_configmap_yaml.write(yaml_serialized)
-        dr_ramen_configmap_yaml.flush()
-        exec_cmd(f"oc apply -f {dr_ramen_configmap_yaml.name}")
+        finally:
+            config.switch_default_cluster_ctx()

@@ -12,6 +12,7 @@ root cause, what QE does differently, the permanent fix, and runnable stopgap st
 | [04](DR-FIX-04-drcluster-config-in-progress.md) | DRCluster `Validated=False(DRClusterConfigInProgress)` with the config already applied | ramen drops the `drcconfig-mw` ManifestWork event and never requeues | upstream ramen bug — nudge required |
 | [05](DR-FIX-05-klusterlet-netpols.md) | klusterlet CrashLoopBackOff, local-cluster AVAILABLE=Unknown, MCH stuck "Installing", MirrorPeer failed | MCE creates `open-cluster-management-agent` with `default-deny-all` but omits the 3 allow policies on OCP 5.0 | pipeline pre-create the 3 allow policies |
 | [06](DR-FIX-06-mco-stuck-phase2.md) | MirrorPeer stuck, token-exchange-agent pods never created, odfmo logs "waiting for tokenexchange addon" | odfmo crashes during Phase 1 (installAgents); on restart skips to Phase 2 with no ManifestWork | upstream odfmo crash-recovery fix; stopgap: delete stale MCA objects |
+| [08](DR-FIX-08-openshift-operators-namespace-wipe.md) | `openshift-operators` namespace deleted/`Terminating`; odfmo, GitOps operator, `ramen-hub-operator-config` all vanish at once | `ramen-dr-cluster` ManifestWork for `local-cluster` claimed `openshift-operators` as a fallback namespace while `drClusterOperator.namespaceName` was blank; OCM garbage-collected it once the ManifestWork moved to `openshift-dr-system`/`openshift-dr-ops` | not root-caused upstream; stopgap: strip stale finalizers, recreate namespace, re-subscribe GitOps + odfmo |
 
 ## The short version
 
@@ -32,6 +33,44 @@ digest-identical to `latest-stable-5.0`
 (`sha256:a263aa63f542d0610c8d3a787597311124969f7c96308d94ad760f83618e9099`).
 
 Fix 04 is independent of the build and may recur on any version; keep the nudge script.
+
+## What the pipeline now does on its own
+
+These fixes used to be applied by hand on almost every run. They are now part of
+the deployment, in [`src/deployment/dr_fixes.py`](src/deployment/dr_fixes.py) and
+wired into the phase that owns each dependency. Every one is idempotent and
+condition-gated — it inspects the cluster and only acts on the exact symptom, so
+a clean run passes straight through them.
+
+| Fix | Where it runs now | Gate |
+|---|---|---|
+| 01 | `DiscoveredDR._require_ux_backend_ready`, before MirrorPeer | only when the oauth-proxy sidecar is actually `ImagePullBackOff`/`ErrImagePull` |
+| 02 | `DiscoveredDR._expose_provider_endpoints` (unchanged) | additive policy, always applied |
+| 03 | `DiscoveredDR._reassert_ramen_dr_cluster_operator`, after MirrorPeer Ready | re-asserted once, then guarded in the background for 45 min because odfmo rewrites repeatedly |
+| 04 | `dr_fixes.wait_for_drclusters_validated`, before the DRPolicy wait | nudges only when `drcconfig-mw` is genuinely `Applied=True` |
+| 05 | hub: a watcher thread started alongside the ACM install; spokes: after import | applies only the policies that are missing |
+| 06 | `DiscoveredDR._validate_mirror_peer` | deletes the MCAs only when they exist *and* no addon ManifestWork does, after a Phase 1 grace period |
+| 07 | `Deployment.wait_for_argocd_apis` | MCO now waits for the ArgoCD CRDs instead of being skipped on a GitOps timing race |
+| 08 | prevented by 03 — `namespaceName` is never left blank; `dr_fixes.check_shared_namespace_claim` logs loudly if the ManifestWork claims `openshift-operators` anyway | — |
+| S3 CA | `DiscoveredDR._add_cacert_ramen_configmap` | per-cluster `default-ingress-cert`, base64-encoded, matched to each profile's endpoint |
+
+Two further causes of manual work were removed at the source:
+
+- **Catalog collision.** The pipeline publishes the ODF registry *under the name*
+  `redhat-operators` and disables the stock source, so `openshift-gitops-operator`
+  and `redhat-oadp-operator` stopped resolving — which is what produced the
+  GitOps failure, the MCO skip (Fix 07), and the hand-patched OADP subscription.
+  `resolve_catalog_source()` now adds the stock index **alongside** the ODF
+  catalog as `redhat-operators-index` and points only the affected subscriptions
+  at it. Swapping the ODF catalog out and back, as was done by hand on
+  oct-16-26, breaks `odr-cluster-operator` in the other direction.
+- **Managed cluster import.** `aws_import_cluster` waited a flat 90 seconds. It
+  now waits for `ManagedClusterConditionAvailable=True` and, if the spoke never
+  joins, re-applies the klusterlet manifest from the hub's `<cluster>-import`
+  secret.
+
+The scripts below remain the way to repair a cluster that is **already** in a bad
+state — the pipeline's versions only run at their proper point in the deployment.
 
 ## Scripts
 

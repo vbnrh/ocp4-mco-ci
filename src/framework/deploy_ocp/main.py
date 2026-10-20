@@ -273,7 +273,6 @@ def main(argv=None):
         deployment.deploy_gitops()
     else:
         logger.info("Skipping GitOps deployment — already Succeeded")
-        deployment._gitops_deployed = True
     # Deploy MCO
     if "deploy_mco" not in completed:
         deployment.deploy_mco()

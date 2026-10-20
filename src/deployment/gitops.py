@@ -1,10 +1,14 @@
 import logging
 import tempfile
 
+import yaml
+
 from src.ocs import ocp
 from src.framework import config
 from src.utility import constants, templating
 from src.utility.cmd import exec_cmd
+from src.utility.utils import get_ocp_version
+from src.ocs.resources.catalog_source import resolve_catalog_source
 from src.deployment.operator_deployment import OperatorDeployment
 from src.utility.exceptions import UnexpectedDeploymentConfiguration
 
@@ -25,7 +29,38 @@ class GitopsDeployment(OperatorDeployment):
 
     def gitops_subscription(self):
         logger.info("Deploying GitOps operator.")
-        self.deploy_operator(subscription_yaml=constants.GITOPS_SUBSCRIPTION_YAML)
+        # openshift-gitops-operator is not in the ODF registry the pipeline
+        # publishes as `redhat-operators`, so resolve the catalog that actually
+        # serves it (adding the stock index if needed) instead of trusting the
+        # template's hardcoded source.
+        catalog_source = resolve_catalog_source(
+            constants.GITOPS_OPERATOR_NAME, get_ocp_version()
+        )
+        self.deploy_operator(
+            subscription_yaml=self._subscription_yaml_for(catalog_source)
+        )
+
+    def _subscription_yaml_for(self, catalog_source):
+        """
+        Write a copy of the GitOps subscription template pointing at the given
+        catalog source.
+
+        Args:
+            catalog_source (str): CatalogSource name to subscribe from
+
+        Returns:
+            str: path to the rendered subscription yaml
+
+        """
+        with open(constants.GITOPS_SUBSCRIPTION_YAML) as f:
+            sub_data = yaml.safe_load(f)
+        sub_data["spec"]["source"] = catalog_source
+        sub_yaml = tempfile.NamedTemporaryFile(
+            mode="w+", prefix="gitops_sub_", suffix=".yaml", delete=False
+        )
+        yaml.dump(sub_data, sub_yaml, default_flow_style=False)
+        sub_yaml.flush()
+        return sub_yaml.name
 
     def gitops_role_binding(self):
         logger.info("Creating GitOps cluster role binding.")

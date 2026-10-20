@@ -2,9 +2,9 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 import multiprocessing as mp
-import yaml
 
 from src.deployment.ocp import OCPDeployment
 from src.deployment.ocs import OCSDeployment
@@ -28,6 +28,7 @@ from src.utility.messenger import message_reports
 from src.deployment.discovered_dr import DiscoveredDR
 from src.deployment.cnv import CNVDeployment
 from src.deployment.workloads import WorkloadDeployment
+from src.deployment import dr_fixes
 from src.ocs.ocp import OCP
 
 log = logging.getLogger(__name__)
@@ -102,10 +103,14 @@ class Deployment(object):
                     ) == "Ready"
                 )
 
+                # The jsonpath filter has to stay single-quoted: exec_cmd runs
+                # through shlex.split, which strips the inner double quotes and
+                # leaves a filter oc rejects — so this always read INCOMPLETE
+                # and CNV was redeployed on every resume.
                 per_cluster["cnv"][i] = (
                     "True" in self._cmd_output(
                         "oc get hyperconverged -n openshift-cnv"
-                        ' -o jsonpath={.items[0].status.conditions[?(@.type=="Available")].status}'
+                        " -o jsonpath='{.items[0].status.conditions[?(@.type==\"Available\")].status}'"
                     )
                 )
 
@@ -136,7 +141,7 @@ class Deployment(object):
                     hub_only["mco"] = (
                         "Succeeded" in self._cmd_output(
                             "oc get csv -n openshift-operators"
-                            " -o jsonpath={.items[?(@.spec.displayName==\"DF Multicluster Orchestrator\")].status.phase}"
+                            " -o jsonpath='{.items[?(@.spec.displayName==\"DF Multicluster Orchestrator\")].status.phase}'"
                         )
                     )
 
@@ -350,13 +355,63 @@ class Deployment(object):
             for proc in processes:
                 proc.join()
 
+    def wait_for_argocd_apis(self, timeout=1800, sleep=30):
+        """
+        Wait for the ArgoCD APIs that odf-multicluster-orchestrator needs.
+
+        The real dependency is the CRDs, not whether deploy_gitops() happened to
+        return cleanly. Keying off a Python flag meant one slow GitOpsCluster
+        reconcile skipped MCO entirely and took the whole DR stack with it
+        (DR-FIX-07): no odfmo, no MirrorPeer, no DRPolicy, all of which then had
+        to be created by hand.
+
+        Must be called with the hub as the active context.
+
+        Args:
+            timeout (int): seconds to wait
+            sleep (int): seconds between polls
+
+        Returns:
+            bool: True if the ArgoCD CRDs are established
+
+        """
+        required = ["applicationsets.argoproj.io", "applications.argoproj.io"]
+        deadline = time.time() + timeout
+        while True:
+            present = self._cmd_output(
+                "oc get crd -o jsonpath={.items[*].metadata.name}"
+            ).split()
+            missing = [crd for crd in required if crd not in present]
+            if not missing:
+                log.info("ArgoCD APIs are available")
+                return True
+            if time.time() >= deadline:
+                log.error(
+                    f"ArgoCD CRDs still missing after {timeout}s: {missing}. "
+                    f"odf-multicluster-orchestrator cannot be installed."
+                )
+                return False
+            log.info(f"Waiting for ArgoCD CRDs: {missing}")
+            time.sleep(sleep)
+
     def deploy_mco(self):
-        if not getattr(self, '_gitops_deployed', False):
-            log.warning(
-                "Skipping MCO deployment — GitOps is not deployed "
-                "(MCO's odf-multicluster-orchestrator requires ArgoCD APIs)"
-            )
+        if not framework.config.multicluster:
+            log.warning("MCO deployment will be skipped (standalone cluster)")
             return
+        framework.config.switch_acm_ctx()
+        if framework.config.MULTICLUSTER["skip_mco_deployment"]:
+            log.warning("MCO deployment will be skipped")
+            framework.config.switch_default_cluster_ctx()
+            return
+        # odfmo's controller needs the ArgoCD APIs, so wait for them — but never
+        # let their absence skip MCO, which is what used to cost the whole DR
+        # stack on a GitOps timing race (DR-FIX-07).
+        if not self.wait_for_argocd_apis():
+            log.error(
+                "Deploying MCO anyway — a missing ArgoCD API may only degrade "
+                "odfmo, whereas skipping MCO loses the entire DR stack"
+            )
+        framework.config.switch_default_cluster_ctx()
         # MCO Deployment
         for i in range(framework.config.nclusters):
             try:
@@ -379,83 +434,72 @@ class Deployment(object):
 
     def _patch_ramen_hub_namespace(self):
         """
-        Workaround for 4.22 ramen bug: drClusterOperator defaults are wrong:
-        - namespaceName is empty → defaults to openshift-operators → dual OG
+        Set the drClusterOperator block ramen ships with wrong defaults:
+        - namespaceName is empty → falls back to openshift-operators → dual OG,
+          and leaves the shared namespace claimable by the ManifestWork (DR-FIX-08)
         - catalogSourceName is 'ramen-catalog' → doesn't exist on managed clusters
         - channelName is 'alpha' → wrong for released builds
-        Patch the configmap with correct values.
+
+        This runs before MirrorPeer exists, so odfmo will overwrite it on the
+        MirrorPeer Ready transition. DiscoveredDR re-asserts it afterwards; see
+        dr_fixes.guard_ramen_hub_config.
         """
         framework.config.switch_acm_ctx()
         try:
-            ramen_cm = OCP(
-                kind="ConfigMap",
-                resource_name=constants.DR_RAMEN_HUB_OPERATOR_CONFIG,
-                namespace=constants.OPENSHIFT_OPERATORS,
-            )
-            ramen_cm.get()
-            ramen_config = yaml.safe_load(
-                ramen_cm.data["data"][constants.DR_RAMEN_CONFIG_MANAGER_KEY]
-            )
-            dr_op = ramen_config.setdefault("drClusterOperator", {})
-            needs_patch = False
-            if dr_op.get("namespaceName") != "openshift-dr-system":
-                dr_op["namespaceName"] = "openshift-dr-system"
-                needs_patch = True
-            if dr_op.get("catalogSourceName") != "redhat-operators":
-                dr_op["catalogSourceName"] = "redhat-operators"
-                needs_patch = True
             ocs_version = framework.config.ENV_DATA.get("ocs_version", "5.0")
-            expected_channel = f"stable-{ocs_version}"
-            if dr_op.get("channelName") != expected_channel:
-                dr_op["channelName"] = expected_channel
-                needs_patch = True
-            if dr_op.get("packageName") != "odr-cluster-operator":
-                dr_op["packageName"] = "odr-cluster-operator"
-                needs_patch = True
-            if dr_op.get("catalogSourceNamespaceName") != "openshift-marketplace":
-                dr_op["catalogSourceNamespaceName"] = "openshift-marketplace"
-                needs_patch = True
-            channel = dr_op.get("channelName", expected_channel)
-            pkg_json = self._cmd_output(
-                "oc get packagemanifest -n openshift-marketplace odr-cluster-operator -o json"
+            dr_fixes.assert_ramen_dr_cluster_operator(
+                f"stable-{ocs_version}",
+                kubeconfig=get_kube_config_path(
+                    framework.config.ENV_DATA["cluster_path"]
+                ),
             )
-            csv_name = ""
-            if pkg_json:
-                import json as _json
-                try:
-                    channels = _json.loads(pkg_json).get("status", {}).get("channels", [])
-                    csv_name = next(
-                        (ch["currentCSV"] for ch in channels if ch["name"] == channel), ""
-                    )
-                except (ValueError, KeyError):
-                    pass
-            if csv_name and dr_op.get("clusterServiceVersionName") != csv_name:
-                dr_op["clusterServiceVersionName"] = csv_name
-                needs_patch = True
-            if not needs_patch:
-                log.info("Ramen hub config already patched correctly")
-                return
-            log.info("Patching ramen-hub-operator-config with correct drClusterOperator values")
-            ramen_cm.data["data"][constants.DR_RAMEN_CONFIG_MANAGER_KEY] = yaml.dump(
-                ramen_config, default_flow_style=False
-            )
-            cm_data = dict(ramen_cm.data)
-            for key in ["annotations", "creationTimestamp", "resourceVersion", "uid"]:
-                cm_data.get("metadata", {}).pop(key, None)
-            import tempfile
-            cm_yaml = tempfile.NamedTemporaryFile(mode="w+", prefix="ramen_cm_patch_", delete=False)
-            yaml.dump(cm_data, cm_yaml, default_flow_style=False)
-            cm_yaml.flush()
-            exec_cmd(f"oc apply -f {cm_yaml.name}")
-            log.info("Ramen hub configmap patched successfully")
         except Exception as ex:
             log.warning(f"Failed to patch ramen hub configmap: {ex}")
         finally:
             framework.config.switch_default_cluster_ctx()
 
+    def _start_klusterlet_netpol_watcher(self, cluster_name, kubeconfig, timeout):
+        """
+        Watch for `open-cluster-management-agent` to appear and apply the allow
+        NetworkPolicies the moment it does.
+
+        This has to run concurrently with the install it is protecting: MCE
+        creates the namespace and its default-deny-all partway through the MCH
+        rollout, and the klusterlet then CrashLoops with no logs until the allow
+        policies exist. Waiting until the install call returns means waiting on
+        an MCH that can never reach Running.
+
+        Args:
+            cluster_name (str): cluster name, for logging
+            kubeconfig (str): kubeconfig path — the thread cannot rely on the
+                KUBECONFIG environment variable, which the main thread mutates
+            timeout (int): seconds the watcher should keep looking
+
+        Returns:
+            threading.Thread: the started watcher
+
+        """
+        def _watch():
+            try:
+                dr_fixes.ensure_klusterlet_netpols(
+                    cluster_name, kubeconfig=kubeconfig, timeout=timeout
+                )
+            except Exception:
+                log.error(
+                    f"[{cluster_name}] klusterlet NetworkPolicy watcher failed",
+                    exc_info=True,
+                )
+
+        watcher = threading.Thread(
+            target=_watch, name=f"klusterlet-netpols-{cluster_name}", daemon=True
+        )
+        watcher.start()
+        return watcher
+
     def deploy_acm(self):
         # ACM Deployment
         for i in range(framework.config.nclusters):
+            watcher = None
             try:
                 framework.config.switch_ctx(i)
                 if (
@@ -464,6 +508,13 @@ class Deployment(object):
                 ):
                     if framework.config.MULTICLUSTER["deploy_acm_hub_cluster"]:
                         log.info("Deploying ACM")
+                        watcher = self._start_klusterlet_netpol_watcher(
+                            framework.config.ENV_DATA["cluster_name"],
+                            get_kube_config_path(
+                                framework.config.ENV_DATA["cluster_path"]
+                            ),
+                            timeout=3600,
+                        )
                         acm_deployment = ACMDeployment()
                         if framework.config.MULTICLUSTER.get("acm_hub_unreleased"):
                             acm_deployment.deploy_acm_hub_unreleased()
@@ -473,6 +524,9 @@ class Deployment(object):
                         log.warning("ACM deployment will be skipped")
             except Exception as ex:
                 log.error("Unable to deploy ACM hub operator", exc_info=True)
+            finally:
+                if watcher:
+                    watcher.join(timeout=60)
         framework.config.switch_default_cluster_ctx()
 
     def configure_submariner(self):
@@ -511,18 +565,68 @@ class Deployment(object):
                                 cluster.ENV_DATA["cluster_path"],
                             )
                             import_managed_cluster.import_cluster()
-                        log.info(
-                            "Sleeping for 90 seconds after importing managed cluster"
-                        )
-                        time.sleep(90)
+                        self._wait_for_managed_clusters_joined()
                     else:
                         log.warning(f"Skipping managed cluster import")
         except Exception as ex:
             log.error("Unable to import cluster", exc_info=True)
         framework.config.switch_default_cluster_ctx()
 
+    def _wait_for_managed_clusters_joined(self, timeout=1200):
+        """
+        Wait for each imported spoke to report Available, repairing the two
+        things that stop it.
+
+        A fixed `sleep(90)` here used to be the only gate, so a spoke that never
+        joined was not noticed until MirrorPeer failed much later with
+        `client info for <cluster>_ocs-storagecluster not found in ConfigMap`.
+        Two causes account for every occurrence seen so far:
+
+        - the spoke hits the same missing-NetworkPolicy klusterlet CrashLoop as
+          the hub (DR-FIX-05, spoke variant)
+        - the auto-import controller never pushed the klusterlet manifest, so
+          the spoke has no agent at all
+
+        Args:
+            timeout (int): seconds to wait per cluster, per attempt
+
+        """
+        hub_kubeconfig = get_kube_config_path(
+            framework.config.clusters[framework.config.get_acm_index()].ENV_DATA[
+                "cluster_path"
+            ]
+        )
+        for cluster in get_non_acm_cluster_config():
+            name = cluster.ENV_DATA["cluster_name"]
+            kubeconfig = get_kube_config_path(cluster.ENV_DATA["cluster_path"])
+            # The spoke's klusterlet needs the same allow policies as the hub's,
+            # and MCE creates that namespace on the spoke only after import.
+            dr_fixes.ensure_klusterlet_netpols(
+                name, kubeconfig=kubeconfig, timeout=600
+            )
+            if dr_fixes.wait_for_managed_cluster_available(
+                name, kubeconfig=hub_kubeconfig, timeout=timeout
+            ):
+                continue
+            log.warning(
+                f"{name} did not become Available — re-applying the klusterlet "
+                f"import manifest"
+            )
+            if dr_fixes.reapply_import_manifest(
+                name, kubeconfig, hub_kubeconfig=hub_kubeconfig
+            ):
+                dr_fixes.ensure_klusterlet_netpols(
+                    name, kubeconfig=kubeconfig, timeout=600
+                )
+                if not dr_fixes.wait_for_managed_cluster_available(
+                    name, kubeconfig=hub_kubeconfig, timeout=timeout
+                ):
+                    log.error(
+                        f"{name} is still not Available after re-import. "
+                        f"MirrorPeer will fail until it joins."
+                    )
+
     def deploy_gitops(self):
-        self._gitops_deployed = False
         for i in range(framework.config.nclusters):
             try:
                 framework.config.switch_ctx(i)
@@ -544,7 +648,6 @@ class Deployment(object):
                                 framework.config.switch_ctx(index)
                                 gitops_deployment = GitopsDeployment()
                                 gitops_deployment.gitops_role_binding()
-                        self._gitops_deployed = True
                     else:
                         log.warning("GitOps deployment will be skipped")
             except Exception as ex:
